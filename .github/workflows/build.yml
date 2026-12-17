@@ -14,31 +14,67 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ubuntu-latest
+    env:
+      THEOS: ${{ github.workspace }}/theos
+      SDK_REV: a4262fddfae9ce1a211f093479edb1555f68228d
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Check SDK and run C++20 tests
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18 file fakeroot dpkg-dev
+      - name: Strict native C++20 tests
+        run: make -C ChessAssistantPro test
+      - name: Install Theos and Linux cross tools
+        uses: actions/checkout@v6
+        with:
+          repository: theos/theos
+          ref: bdd2cd1d2fb7b749d43e4bd97df2e36fa2343bdd
+          path: theos
+          persist-credentials: false
+      - uses: actions/cache@v4
+        id: sdk
+        with:
+          path: theos/sdks/iPhoneOS17.5.sdk
+          key: theos-ios17.5-${{ env.SDK_REV }}
+      - name: Install pinned Theos SDK
+        if: steps.sdk.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          xcrun --sdk iphoneos --show-sdk-version
-          make -C ChessAssistantPro test
-      - name: Build signed ARM64 iOS 17.0 package
-        run: make -C ChessAssistantPro package
+          curl -fsSL --retry 3 "https://codeload.github.com/Tonwalter888/iOS-SDKs/tar.gz/$SDK_REV" -o "$RUNNER_TEMP/sdk.tgz"
+          echo "34077984a6d82e2df0d9160ba9c21cb612ba606d3f45682cde3469c0168f9cca  $RUNNER_TEMP/sdk.tgz" | sha256sum -c -
+          mkdir -p "$THEOS/sdks"
+          tar xzf "$RUNNER_TEMP/sdk.tgz" -C "$THEOS/sdks" --strip-components=1 "iOS-SDKs-$SDK_REV/iPhoneOS17.5.sdk"
+      - name: Cross-compile and sign ARM64 iOS 17.0
+        working-directory: ChessAssistantPro
+        run: |
+          set -euo pipefail
+          bin="$THEOS/toolchain/linux/iphone/bin"
+          mkdir -p "$bin" "$THEOS/bin"
+          ln -s "$(command -v clang++-18)" "$bin/clang++"
+          ln -s "$(command -v ld64.lld-18)" "$bin/ld64.lld"
+          curl -fsSL --retry 3 https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_linux_x86_64 -o "$THEOS/bin/ldid"
+          echo "d7d8c8b06ec913b2778e3e2e0306b5383e83fafe994a3f8acf25f4a525e2a9e9  $THEOS/bin/ldid" | sha256sum -c -
+          chmod +x "$THEOS/bin/ldid"
+          make all
+          lib=.theos/pure-maia/ChessAssistantPro.dylib
+          file "$lib" | grep -E 'Mach-O 64-bit.*dynamically linked shared library.*arm64'
+          llvm-objdump-18 --macho --dylibs-used "$lib" | grep -F '@rpath/CydiaSubstrate.framework/CydiaSubstrate'
+          python3 verify_macho.py "$lib"
+          fakeroot make package
       - name: Verify Debian payload and size
         working-directory: ChessAssistantPro
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
           set -euo pipefail
-          if ! command -v dpkg-deb >/dev/null; then brew install dpkg; fi
           deb=packages/ChessAssistantPro.deb
           bytes=$(wc -c < "$deb")
           printf 'Package size %d bytes\n' "$bytes"
           test "$bytes" -lt 1048576
-          shasum -a 256 "$deb"
+          sha256sum "$deb"
           dpkg-deb -I "$deb"
           dpkg-deb -c "$deb"
           prefix=./Library/MobileSubstrate/DynamicLibraries/ChessAssistantPro
