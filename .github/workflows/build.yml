@@ -62,9 +62,11 @@ jobs:
           chmod +x "$THEOS/bin/ldid"
           make all
           lib=.theos/pure-maia/ChessAssistantPro.dylib
-          file "$lib" | grep -E 'Mach-O 64-bit.*dynamically linked shared library.*arm64'
-          llvm-objdump-18 --macho --dylibs-used "$lib" | grep -F '@rpath/CydiaSubstrate.framework/CydiaSubstrate'
+          # file descriptions differ by libmagic version. Validate numeric Mach-O fields.
+          file "$lib"
           python3 verify_macho.py "$lib"
+          llvm-objdump-18 --macho --dylibs-used "$lib" | tee "$RUNNER_TEMP/dylibs.txt"
+          grep -F '@rpath/CydiaSubstrate.framework/CydiaSubstrate' "$RUNNER_TEMP/dylibs.txt"
           fakeroot make package
       - name: Verify Debian payload and size
         working-directory: ChessAssistantPro
