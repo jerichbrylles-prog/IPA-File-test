@@ -45,6 +45,8 @@ def verify(path):
         require(new >= max(raw,old), f"EV regression at {elo}")
         require(len(quiet)>=15 and all("offer" not in r["verdict"] and "BRILL" not in r["tags"]
                                       for r in quiet), "quiet sacrifice")
+        require(all(float(r["pickP"])<.99 or float(r["pickP"])<=float(r["rawP"])+.0001
+                    for r in quiet), "artificial quiet confidence spike")
         if elo>=1800:
             require(changes and min(tilt,fatigue)>=new-.015, "stress regression")
         tactical = []

@@ -800,7 +800,10 @@ class MaiaEngine {
                         }
                     }
                 x.ratio=h0>0?h/h0:1;
-                if(x.forced || x.book || x.kl<=x.klLimit) break;
+                // Temperature controls the draw. Do not turn a strong prior
+                // into near certainty on the host arrows just by sharpening it.
+                const bool spike=moves.front().probability>std::max(.985,raw.front().probability+1e-7);
+                if(!spike && (x.forced || x.book || (x.kl<=x.klLimit && x.ratio>=.65))) break;
             }
         }
 
