@@ -21,12 +21,12 @@ all: $(DYLIB)
 
 test:
 	@mkdir -p $(BUILD)
-	@set -eu; for name in board_rules engine_pipeline; do \
+	@set -eu; for name in board_rules engine_pipeline style_session_audit; do \
 	  $(HOST) -std=c++20 -O2 $(WARN) ../tests/$$name.cpp -o $(BUILD)/$$name; \
 	  $(BUILD)/$$name; \
 	done
 
-$(DYLIB): Tweak.xm CAPChessBoard.hpp CAPMaiaEngine.hpp CAPPosition.hpp CAPHumanMind.hpp CAPOpeningBook.hpp substrate.tbd Makefile
+$(DYLIB): Tweak.xm CAPChessBoard.hpp CAPMaiaEngine.hpp CAPPosition.hpp CAPHumanMind.hpp CAPDecision.hpp CAPOpeningBook.hpp substrate.tbd Makefile
 	@mkdir -p $(BUILD)
 ifeq ($(shell uname -s),Linux)
 	$(BIN)/clang++ --target=$(ARCHS)-apple-ios17.0 -isysroot "$(SDK)" -nostdinc++ \

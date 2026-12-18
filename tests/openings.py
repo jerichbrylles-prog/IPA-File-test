@@ -74,7 +74,10 @@ D d4 d5 e3 Nf6 Bd3 e6 f4 c5 c3
 C d4 c5 d5 Nf6 Nc3 Ne4 Nxe4
 C d4 g6 c4 Bg7 Nc3 c5 d5
 C e4 Nh6 d4""".splitlines()
-EXTRA = """1 A e4 c5 Nf3 Nc6 d4 cxd4 Nxd4 g6
+EXTRA = """14 A Nf3 Nf6 g3 g6 Bg2 Bg7
+25 A b3 d5 Bb2 Nf6
+36 A g3 Nf6 Bg2 g6
+1 A e4 c5 Nf3 Nc6 d4 cxd4 Nxd4 g6
 1 A e4 c5 Nf3 g6 d4 cxd4 Nxd4 Bg7
 1 A e4 c5 Nf3 e6 d4 cxd4 Nxd4 Nc6
 1 A e4 c5 Nf3 d6 d4 cxd4 Nxd4 Nf6 Nc3 Nc6 Bg5 e6 Qd2 Be7

@@ -289,6 +289,11 @@ struct CAPStream {
             if(recent.count==4) for(unsigned i=0;i<4;++i) stats.recent[i]=[recent[i] intValue];
             stats.lastStart[0]=[d[@"black"] intValue];
             stats.lastStart[1]=[d[@"white"] intValue];
+            if(d[@"confidence"]) stats.confidence=cap::clip([d[@"confidence"] doubleValue]);
+            stats.revenge=cap::clip([d[@"revenge"] doubleValue]);
+            NSArray *history=d[@"history"];
+            if(history.count==8) for(unsigned i=0;i<8;++i) stats.history[i]=[history[i] unsignedLongLongValue];
+            if(d[@"time"]) stats.rest(NSDate.date.timeIntervalSince1970-[d[@"time"] doubleValue]);
             written=stats.recent;
             engine.restore(stats);
             saved = stats.games;
@@ -298,7 +303,10 @@ struct CAPStream {
         const auto s = engine.session();
         if (saved == s.games && written==s.recent) return;
         written=s.recent;
+        NSMutableArray *history=[NSMutableArray arrayWithCapacity:8];
+        for(auto key:s.history) [history addObject:@(key)];
         [NSUserDefaults.standardUserDefaults setObject:@{
+            @"history":history, @"confidence":@(s.confidence), @"revenge":@(s.revenge), @"time":@(NSDate.date.timeIntervalSince1970),
             @"mean": @(s.meanLoss), @"form": @(s.form), @"games": @(s.games), @"wave": @(s.wave), @"tilt": @(s.tilt), @"fatigue": @(s.fatigue),
             @"black": @(s.lastStart[0]), @"white": @(s.lastStart[1]), @"recent": @[@(s.recent[0]),@(s.recent[1]),@(s.recent[2]),@(s.recent[3])]
         } forKey:@"CAP.Session.v1"];
@@ -319,21 +327,21 @@ static void CAPReport(const cap::Result& r, const char *source, const char *obse
     if (r.hit || !r.output) return;
     const auto& out = *r.output;
     if (out.ranked.empty()) {
-        CAPUILog([NSString stringWithFormat:@"[MAIA-36L] terminal=%d last=%s", int(out.terminal), observed]);
+        CAPUILog([NSString stringWithFormat:@"[MAIA-50L] terminal=%d last=%s", int(out.terminal), observed]);
         return;
     }
     const auto& x = out.mind;
-    static const char *styles[] = {"ATTACKER","SOLID_POSITIONAL","TACTICAL_GAMBITEER","CHAMELEON_MASTER","ENDGAME_GRINDER"};
+    static const char *styles[] = {"CLASSICAL","ROMANTIC","COUNTER","GRINDER","ENDGAME","UNIVERSAL","GAMBIT","SOLID","SWINDLER","HYPERMODERN","PREVENT","BLITZ"};
     static const char *profiles[] = {"AGGR","SOLID","SHARP","ERRATIC"};
     const auto& pick = out.ranked.front();
     for (const auto& c : out.lines) {
         if (cap::Board::moveToIndex(c.move) != cap::Board::moveToIndex(pick.move)) continue;
         const double ms = std::chrono::duration<double,std::milli>(cap::Clock::now()-start).count();
         CAPUILog([NSString stringWithFormat:
-            @"[MAIA-36L] E=%d/%d cu=%s call=%.2f op=%d psi=%.2f/%.2f/%.2f/%.2f kl=%.3f emergency=%d V=%.3f H=%.2f T=%.2f st=%s ph=%s sty=%s opp=%s eco=%s/%s "
-             "p=%d/%d/%d/%d raw=%s -> pick=%s(dEV=%.3f%s%s%s%s) %.2fms%s TV=%.3f last=%s fen=%s",
-            x.elo,x.effective,units,callMs,x.book,x.psi.confidence,x.psi.tilt,x.psi.flow,x.psi.fatigue,x.kl,int(x.emergency),out.expected,x.entropy,x.temperature,x.state(),x.phase(),
-            styles[int(x.style)],profiles[int(x.opponent)],x.map.band,x.map.name(),
+            @"[MAIA-50L] E=%d/%d cu=%s call=%.2f op=%d psi=%.2f/%.2f/%.2f/%.2f/%.2f/%.2f kl=%.3f emergency=%d V=%.3f H=%.2f T=%.2f st=%s ph=%s sty=%s goal=%d anomaly=%.3f flags=%d opp=%s eco=%s/%s "
+             "p=%d/%d/%d/%d raw=%s -> pick=%s(dEV=%.3f%s%s%s%s) tot=%.2fms%s TV=%.3f last=%s fen=%s",
+            x.elo,x.effective,units,callMs,x.book,x.psi.confidence,x.psi.tilt,x.psi.flow,x.psi.fatigue,x.psi.distraction,x.psi.anxiety,x.kl,int(x.emergency),out.expected,x.entropy,x.temperature,x.state(),x.phase(),
+            styles[x.persona.id],int(x.persona.goal),x.anomaly,x.flagged,profiles[int(x.opponent)],x.map.band,x.map.name(),
             r.calls[0],r.calls[1],r.calls[2],r.calls[3],out.raw.uci,pick.move.uci,c.loss,
             c.brilliant?" BRILL!":"",c.trick?" TRICK":"",c.miss?" MISS":"",c.forcedWin?" MATE":"",
             ms,r.expired?" deadline":"",x.divergence,observed,source ? source : "reconciled"]);

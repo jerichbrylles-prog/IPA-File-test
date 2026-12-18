@@ -267,6 +267,19 @@ inline double technique(const Board& b,const Board& child,Move m,Ending ending,i
         const bool ours=isColor(child.sq[i],us);
         const int toGoal=(i&7)+(isWhite(child.sq[i])?56:0);
         const int steps=range(i,toGoal);
+        if(ours && m.to==i && (i%8<=1 || i%8>=6) && range(other,toGoal)>steps)
+            score+=.012;
+        if(t==4 && safe && ending==Ending::Rook) {
+            const int row=Board::relativeSquare(m.to,us)/8;
+            // Rook between the defending king and passer, bridge and third-rank defense.
+            if(ours && (other%8-m.to%8)*(i%8-m.to%8)<0) score+=.014;
+            if(ours && steps==1 && range(k,toGoal)<=1 && row==3) score+=.019;
+            if(!ours && steps>=3 && row==2 && range(k,toGoal)<=1) score+=.018;
+        }
+        if(!ours && ending==Ending::Bishop && (i%8==0 || i%8==7) && t==6 && range(k,toGoal)<=1) {
+            for(int j=0;j<64;++j) if(pieceType(child.sq[j])==3 && isColor(child.sq[j],!us)
+                && (j%8+j/8+toGoal%8+toGoal/8)%2) score+=.04;
+        }
         if(ours && m.to==i) score+=range(other,toGoal)>steps+1?.033:.011;
         if(!ours && t==6 && range(k,toGoal)<=steps && range(m.from,toGoal)>steps) score+=.024;
         if((ending==Ending::Rook || ending==Ending::Heavy) && t==4 && (m.to&7)==(i&7) &&

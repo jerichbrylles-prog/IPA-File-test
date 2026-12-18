@@ -627,14 +627,14 @@ void replayGate() {
         int elo;
         double raw,old,current,tilt,fatigue,flow;
         int changes;
-        double tactical;
+        double tactical,previous,stress;
     };
     constexpr Evidence measurements[]={
 #include "strength.inc"
     };
     for(auto r:measurements) {
-        check(r.current>=std::max(r.raw,r.old),"paired MIL mean EV floor");
-        if(r.elo>=1800) check(r.changes>0 && r.current-std::min(r.tilt,r.fatigue)<=.015,"stress EV");
+        check(r.current>=std::max(r.previous,r.old) && r.previous>=r.raw && r.current>r.raw,"paired MIL mean EV floor");
+        if(r.elo>=1800) check(r.changes>0 && r.current-std::min({r.tilt,r.fatigue,r.flow,r.stress})<=.005,"stress EV");
         if(r.elo>=2200) check(r.tactical>=.95,"conversion fixtures");
     }
     auto trap=Board::fromFEN("7k/5Q2/8/8/8/8/Pr6/K7 b - - 0 30");
@@ -643,8 +643,8 @@ void replayGate() {
           "L25 forced recapture stalemate rescue");
 }
 void strengthFirst() {
-    for(auto e:{400,999,1000,1399,1400,1799,1800,2199,2200,3500})
-        check(close(floorWidth(e),e<1000?.130:e<1400?.075:e<1800?.045:e<2200?.028:.018),"EV boundary");
+    for(const auto& point:slider)
+        check(close(floorWidth(point.elo),point.width),"EV boundary");
     check(utility(0,1800,.9)==0 && -utility(-.1,1800,.9)>utility(.1,1800,.9),"prospect asymmetry");
     bool family[73]{};
     for(const auto& row:book) family[row.family]=true;
