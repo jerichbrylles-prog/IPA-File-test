@@ -28,7 +28,9 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18 file fakeroot dpkg-dev
       - name: Strict native C++20 tests
-        run: make -C ChessAssistantPro test
+        run: |
+          python3 tests/strength.py
+          make -C ChessAssistantPro test
       - name: Install Theos and Linux cross tools
         uses: actions/checkout@v6
         with:

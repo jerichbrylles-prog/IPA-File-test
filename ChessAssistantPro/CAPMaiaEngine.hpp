@@ -1,5 +1,6 @@
 #pragma once
-#include "CAPPosition.hpp"
+#include "CAPHumanMind.hpp"
+#include "CAPOpeningBook.hpp"
 #include <array>
 #include <chrono>
 #include <functional>
@@ -27,9 +28,14 @@ using NowFn = std::function<Clock::time_point()>;
 struct BudgetReached {};
 struct InputRejected {};
 
+using Batch = std::vector<std::unique_ptr<Prediction>>;
+using BatchFn = std::function<Batch(const std::vector<Board>&,int,int)>;
 struct Settings {
     std::chrono::milliseconds budget{125};
-    int candidates = 5;
+    int candidates = 6;
+    bool openings=true;
+    double* latency=nullptr;
+    Psyche initial{};
     int deepCandidates = 2;
     uint64_t seed = 1;
 };
@@ -66,13 +72,19 @@ enum class Profile { Aggressive, Solid, Sharp, Erratic };
 struct SessionStats {
     double meanLoss=0, form=0;
     unsigned games=0;
+    double wave=0;
+    std::array<int,4> recent{};
+    double fatigue=0,tilt=0;
+    int lastStart[2]{-1,-1};
     void complete(double loss) {
         form=std::clamp(.75*form+.25*(meanLoss-loss),-.2,.2);
         meanLoss=games?.85*meanLoss+.15*loss:loss;
+        wave=nextForm(wave,mix64(games));
         ++games;
     }
 };
 struct Side {
+    Psyche psi;
     double accuracy=.5, pressure=0, checks=0, unusual=0;
     int samples=0, shock=0, focus=0, misses=0;
     std::optional<double> previous, predicted;
@@ -100,6 +112,10 @@ struct Side {
     }
 };
 struct Mind {
+    Psyche psi;
+    int book=0;
+    bool emergency=false,forced=false,rootOnly=false;
+    double kl=0,ratio=1,klLimit=0;
     Map map;
     Style style{};
     Profile opponent{};
@@ -136,7 +152,8 @@ inline Mind context(const Board& b,const Side& s,const SessionStats& stats,doubl
     x.refute=s.predicted && value-*s.predicted>=.09+.09*(1-scale);
     x.reflex=top>=.72 && !x.refute;
     x.sharp=x.map.tension>=5 || b.inCheck() || (x.map.opposite && x.map.exposed);
-    x.limit=elo>=2000 && x.refute && x.sharp?5:4;
+    x.limit=elo>=1600?6:5;
+    x.psi=s.psi;
     x.opening=x.ply<=14 && x.map.ending==Ending::None &&
         !(x.refute && (x.map.plan!=Plan::Develop || x.map.tension>=3));
     x.focus=((s.previous && *s.previous-value>=.04) || (value>=.38 && value<=.49))?3:s.focus;
@@ -158,11 +175,17 @@ struct Candidate {
     int times=0;
     std::optional<double> naturalReply;
     bool verified=false, brilliant=false, trick=false, miss=false;
-    std::array<double,25> nudges{};
+    Vision vision{};
+    int mateDistance=0;
+    double bookWeight=0,forcing=0,effort=0;
+    std::optional<double> calibrated;
+    int family=0;
+    bool safe=false,rescue=false;
+    std::array<double,36> nudges{};
     void clampBonus() {
         double sum=0;
         for(double n:nudges) sum+=n;
-        bonus=std::clamp(sum,-.32,.32);
+        bonus=std::clamp(sum,-.45,.45);
     }
 
     Move move{};
@@ -173,6 +196,7 @@ struct Candidate {
     bool forcedLoss = false;
     bool forcedWin = false;
     std::optional<double> score() const {
+        if(calibrated) return calibrated;
         return three ? three : two ? two : one;
     }
 };
@@ -284,7 +308,7 @@ class MaiaEngine {
     const char* observed="-";
 
     void complete() {
-        if (!completed && samples) stats.complete(gameLoss/samples);
+        if (!completed && plies) stats.complete(samples?gameLoss/samples:stats.meanLoss);
         completed=true;
     }
     void played(const Board& before,Move move,const Board& after,Clock::time_point time) {
@@ -302,10 +326,21 @@ class MaiaEngine {
         us.forecast.clear();
         if(observation && observation->terminal==Terminal::None) {
             const auto& out=*observation;
+            const double prior=us.previous.value_or(out.expected);
             us.previous=out.expected;
             us.focus=std::max(0,out.mind.focus-1);
             us.shock=std::max(0,out.mind.shock-1);
             for(const auto& c:out.lines) if(Board::moveToIndex(c.move)==Board::moveToIndex(move)) {
+                us.psi.evolve(out.mind.elo,prior,out.expected,out.mind.entropy,c.score() && c.loss<.02,
+                    us.surprise,.2*(before.kingShelter(before.whiteToMove)<2)+.25*(interval<2.2)+
+                    std::abs(out.expected-c.worst),stats.games,move.to,us.pressure,us.accuracy);
+                stats.fatigue=us.psi.fatigue;
+                stats.tilt=us.psi.tilt;
+                if(c.family && out.mind.ply<=1) {
+                    stats.lastStart[before.whiteToMove]=Board::moveToIndex(move);
+                    std::rotate(stats.recent.begin(),stats.recent.begin()+1,stats.recent.end());
+                    stats.recent.back()=c.family;
+                }
                 us.forecast=c.opponent;
                 us.predicted=c.one;
                 if(c.score()) {
@@ -360,7 +395,8 @@ class MaiaEngine {
         if (!successor) {
             // Only a return to the initial setup or observed terminal is
             // evidence of a completed game. Never score arbitrary FEN jumps.
-            if(current && board.fullmove==1 && board.whiteToMove && board.castling==15) complete();
+            if(current && board.castling==15 && board.fullmove<=2 &&
+               (board.fullmove<current->fullmove || (board.fullmove==1 && board.whiteToMove))) complete();
             reset();
             ++visits[board.repetitionHash()];
         }
@@ -396,6 +432,7 @@ class MaiaEngine {
         const Clock::time_point deadline;
         const int self, opponent;
         Result& result;
+        const BatchFn& batch;
         std::unique_ptr<Tokens> buffer = std::make_unique<Tokens>();
 
         bool stop() {
@@ -467,8 +504,16 @@ class MaiaEngine {
         }
         void first(const Board& root, Analysis& out) {
             const auto& x=out.mind;
+            Batch children;
+            if(batch && !stop() && !x.reflex) {
+                std::vector<Board> boards;
+                for(const auto& c:out.lines) boards.push_back(root.makeMove(c.move));
+                children=batch(boards,opponent,self);
+                if(children.size()!=boards.size()) children.clear();
+                else ++result.calls[1];
+            }
             for(auto& c:out.lines) {
-                if(stop()) break;
+                if(stop() && children.empty()) break;
                 const Board child=root.makeMove(c.move);
                 const auto legal=child.generateLegalMoves();
                 c.terminal=terminal(child,legal,{});
@@ -480,7 +525,7 @@ class MaiaEngine {
                 }
                 // Visible immediate mate threat is also checked for reflex moves.
                 if(x.reflex || self>=1200) for(const auto& r:legal) {
-                    if(stop()) break;
+                    if(stop() && children.empty()) break;
                     const auto reply=child.makeMove(r);
                     if(reply.inCheck() && reply.generateLegalMoves().empty()) {
                         c.forcedLoss=true;
@@ -490,14 +535,18 @@ class MaiaEngine {
                     }
                 }
                 if(c.forcedLoss) continue;
-                const auto p=predict(child,1,opponent,self);
+                auto p=children.empty()?predict(child,1,opponent,self):
+                    std::move(children[size_t(&c-out.lines.data())]);
                 if(!p) break;
+                if(!expectedScore(p->valueLogits) || !std::all_of(p->moveLogits.begin(),p->moveLogits.end(),
+                    [](float v){return std::isfinite(v);})) {result.failed=true;return;}
                 c.one=1-*expectedScore(p->valueLogits);
                 c.worst=*c.one;
                 c.opponent=rank(legal,p->moveLogits);
                 for(const auto& r:c.opponent)
                     if(r.probability>0) c.entropy-=r.probability*std::log(r.probability);
-                if(x.reflex && &c==&out.lines.front() && *c.one>=out.expected-.12) return;
+                if(x.reflex && &c==&out.lines.front() && *c.one>=out.expected-.12 &&
+                    scan(root,c.move,self).risk==0 && engine.cfg.latency) return;
             }
         }
 
@@ -562,78 +611,197 @@ class MaiaEngine {
 
         void finish(const Board& b,Analysis& out,const std::vector<RankedMove>& raw) const {
             auto& x=out.mind;
+            const auto& side=engine.sides[b.whiteToMove];
+            const auto& p=x.psi;
+            const uint64_t key=x.map.zobrist^engine.salt;
+            const bool fast=engine.interval<2.2;
+            const double scale=strength(self);
+            x.temperature=std::max(.22,p.temperature(self,x.entropy,fast,engine.stats.wave)-
+                .03*x.convert-.02*(x.focus>0));
+            x.lambda=10+8*scale;
+            x.delta=.025-.013*scale;
+            bool win=false,save=false;
+            const int threshold=self>=1400?150:self>=1000?200:500;
+            int shortest=99;
             double mean=0;
             int count=0;
-            bool win=false, safe=false;
-            for(const auto& c:out.lines) {
-                if(c.score()) out.best=std::max(out.best,*c.score());
-                if(!c.opponent.empty()) { mean+=c.entropy; ++count; }
+            for(auto& c:out.lines) {
+                const auto child=b.makeMove(c.move);
+                c.vision=scan(b,c.move,self);
+                if(c.vision.mate) {c.forcedWin=true;c.one=1;c.mateDistance=1;}
+                if(c.vision.mated) c.forcedLoss=true;
+                const int deficit=(b.blackMaterial()-b.whiteMaterial())*(b.whiteToMove?1:-1);
+                c.rescue=(out.expected<=.30 || (x.map.pieces<=12 && deficit>=2 && out.expected<.5)) && (c.vision.trap || c.vision.stale ||
+                    child.insufficientMaterial() || engine.occurrences(child.repetitionHash())>=2);
+                if(c.rescue) {c.one=.5;c.two.reset();c.three.reset();}
+                // A comparable one-ply value exists across the shortlist.
+                // Deeper selective replies only refine that common horizon.
+                if(c.one && c.two && !c.forcedLoss && !c.forcedWin && !c.rescue)
+                    c.calibrated=.85 * *c.one + .15 * *c.score();
+                if(c.forcedWin) {
+                    if(!c.three) c.one=1;
+                    c.calibrated=1;
+                    if(!c.mateDistance) c.mateDistance=2;
+                    shortest=std::min(shortest,c.mateDistance);
+                }
                 win|=c.forcedWin;
-                safe|=!c.forcedLoss;
+                save|=c.rescue;
+                // Illegal tactical choices cannot define the safe EV optimum.
+                if(c.score() && (c.forcedWin || c.rescue || (!c.forcedLoss && c.vision.risk<threshold &&
+                   !(c.vision.stale && out.expected>=.62)))) out.best=std::max(out.best,*c.score());
+                if(!c.opponent.empty()) {mean+=c.entropy;++count;}
             }
             if(count) mean/=count;
-            const auto& side=engine.sides[b.whiteToMove];
-            const uint64_t key=x.map.zobrist^engine.salt;
-            const double wave=std::sin(.37*x.ply+6.28*uniform64(engine.salt));
-            const bool relax=!win && std::none_of(out.lines.begin(),out.lines.end(),[](const Candidate& c){return c.forcedLoss;}) && x.canMiss(out.expected,side.misses) && wave>.66;
-            std::vector<RankedMove> pool;
-            for(size_t i=0;i<out.lines.size();++i) {
-                Candidate& c=out.lines[i];
-                auto& r=out.ranked[i];
+            // Stage 1. Freeze membership before style, temperature or sampling.
+            double highest=-1,second=-1;
+            int least=INT_MAX;
+            for(auto& c:out.lines) {
                 if(c.score()) c.loss=std::max(0.,out.best-*c.score());
-                if(!result.expired && !x.reflex && engine.now()<deadline) {
-                    shape(b,out,c,mean,side,engine.occurrences(b.makeMove(c.move).repetitionHash()),engine.salt);
-                    if(relax && c.loss>=.025 && c.loss<=.070 && !c.forcedLoss && !c.brilliant) {
-                        c.miss=true;
-                        c.nudges[9]=.06*wave;
-                    }
-                    c.clampBonus();
+                const bool stale=c.vision.stale && out.expected>=.62;
+                const int risk=c.forcedLoss?30000:stale?20000:c.vision.risk;
+                least=std::min(least,risk);
+                c.safe=win?(c.forcedWin && c.mateDistance==shortest):save?c.rescue:risk<threshold &&
+                    (x.book || (!c.score()?out.best==0:c.loss<=floorWidth(self)));
+                if(c.safe && c.score()) {
+                    double ev=*c.score();
+                    if(ev>highest){second=highest;highest=ev;}
+                    else second=std::max(second,ev);
                 }
+            }
+            if(std::none_of(out.lines.begin(),out.lines.end(),[](const Candidate& c){return c.safe;})) {
+                // No certified option. Mark the exception and minimize forced damage.
+                x.emergency=true;
+                double best=-1;
+                for(auto& c:out.lines) {
+                    const int risk=c.forcedLoss?30000:c.vision.stale && out.expected>=.62?20000:c.vision.risk;
+                    if(risk==least) best=std::max(best,c.score().value_or(0));
+                }
+                for(auto& c:out.lines) c.safe=(c.forcedLoss?30000:c.vision.stale && out.expected>=.62?20000:c.vision.risk)==least &&
+                    c.score().value_or(0)==best;
+            }
+            if(!x.emergency && !x.book && self>=1600 && second>=0 && highest-second>=.055)
+                for(auto& c:out.lines) if(c.safe && c.score()!=highest) c.safe=false;
+            std::vector<RankedMove> pool;
+            const auto& last=engine.sides[!b.whiteToMove].last;
+            for(auto& c:out.lines) if(c.safe) {
+                auto it=std::find_if(out.ranked.begin(),out.ranked.end(),[&](const RankedMove& r){
+                    return Board::moveToIndex(r.move)==Board::moveToIndex(c.move);
+                });
+                auto r=*it;
+                const auto m=c.move;
+                const auto child=b.makeMove(m);
+                const bool us=b.whiteToMove;
+                const bool capture=gain(b,m)>0, check=child.inCheck();
+                const double force=check?1.:capture?.65:.0;
+                const double active=clip(.5+(Board::relativeSquare(m.to,us)/8-Board::relativeSquare(m.from,us)/8)*.16);
+                const double load=clip(.18*x.map.tension+.12*c.entropy+std::abs(c.worst-c.one.value_or(c.worst))+.24*force);
+                c.forcing=force+.2*active;
+                c.effort=load;
+                const double attention=clip(1.-.15*std::min({range(m.to,b.findKing(!us)),range(m.to,27),
+                    last.to<64?range(m.to,last.to):8}));
+                auto& n=c.nudges;
+                shape(b,out,c,mean,side,engine.occurrences(child.repetitionHash()),engine.salt);
+                const double v=out.expected,ref=.7*p.ema+.3*v;
+                const double ev=c.score().value_or(v);
+                if(v<.42 || (us?b.whiteMaterial()-b.blackMaterial():b.blackMaterial()-b.whiteMaterial())<0)
+                    n[25]=c.rescue?.35:(.5+p.grit)*(.05*force+.025*(c.entropy-mean)-.04*(capture&&!check)+
+                        .05*child.isPassedPawn(m.to)+.05*(capture && pieceType(b.sq[m.to])==1));
+                if(v<=.30) {
+                    if(check && c.times) n[25]+=.12;
+                    if(x.map.ending==Ending::Bishop && !capture && child.kingShelter(us)>=b.kingShelter(us))
+                        n[25]+=.025;
+                    if(x.map.plan==Plan::Wing && !capture && !check) n[25]+=.015;
+                }
+                n[26]=(.16+.2*scale)*(utility(ev-ref,self,p.tilt)-utility(v-ref,self,p.tilt));
+                n[27]=.16*p.tilt*force+.05*(p.confidence+p.momentum)*active+
+                    .06*p.anxiety*(child.kingShelter(us)-b.kingShelter(us));
+                n[28]=-.2*p.fatigue*load;
+                n[29]=.06*(1-scale)*attention;
+                n[30]=p.sector==(m.to&7)/3 && !x.refute && !b.inCheck()?.035+.015*p.flow:0;
+                n[31]=fast?.035*(force-load):0;
+                n[32]=.035*((1-scale)*(attention+c.one.value_or(ev)-ev)+(p.pride+p.tilt)*active);
+                n[33]=us?.024*active*(x.ply<30):.025*(x.refute?force:1-load);
+                n[34]=.04*engine.stats.wave*(force-load);
+                n[35]=.04*(side.unusual*(1-load)+side.accuracy*active);
+                const double wave=std::sin(.37*x.ply+6.28*uniform64(engine.salt));
+                if(x.canMiss(v,side.misses) && !win && !save && v<.62 && wave>.66 &&
+                   c.vision.see>=0 && c.loss>.004 && c.loss<=floorWidth(self)) {
+                    c.miss=true;n[9]=.035*wave;
+                }
+                c.clampBonus();
                 r.logit+=c.bonus-x.lambda*std::max(0.,c.loss-x.delta);
-                if((!win || c.forcedWin) && (!safe || !c.forcedLoss)) pool.push_back(r);
+                if(x.book) r.logit=std::log(c.bookWeight)+c.bonus;
+                pool.push_back(r);
             }
-            if(x.reflex || result.expired) x.temperature=1;
-            const double temp=x.temperature;
-            for(auto& r:pool) r.logit/=temp;
             normalize(pool);
-            double mass=0;
-            size_t n=0;
-            while(n<pool.size() && (n<2 || mass<x.cutoff)) mass+=pool[n++].probability;
-            double draw=uniform64(key)*mass;
-            size_t pick=0;
-            if(!x.reflex && !result.expired && !win)
-                while(pick+1<n && (draw-=pool[pick].probability)>0) ++pick;
-            // The UI reads argmax. If we sampled a lower-ranked move, pool
-            // only the leading probabilities that would outrank it. Keep
-            // their combined mass and every other probability unchanged.
-            auto& moves=out.ranked;
-            const int index=Board::moveToIndex(pool[pick].move);
-            normalize(moves);
-            size_t chosen=0;
-            while(Board::moveToIndex(moves[chosen].move)!=index) ++chosen;
-            const double peak=moves.front().logit;
-            double combined=std::exp((moves[chosen].logit-peak)/temp);
-            size_t above=0;
-            while(above<chosen) {
-                const double p=std::exp((moves[above].logit-peak)/temp);
-                if(p<=combined/(above+1)) break;
-                combined+=p;
-                ++above;
+            x.forced=pool.size()==1 || win || save;
+            if(pool.size()>1) {
+                const double gap=pool[0].logit-pool[1].logit;
+                x.temperature=std::max(.22,x.temperature-.04*std::tanh(gap));
             }
-            const double level=temp*std::log(combined/(above+1));
+            for(auto& r:pool) r.logit/=x.temperature;
+            normalize(pool);
+            double draw=uniform64(key);
+            size_t pick=0;
+            if(!x.reflex && !win && !result.expired)
+                while(pick+1<pool.size() && (draw-=pool[pick].probability)>0) ++pick;
+            // The host uses argmax. Project the displayed distribution toward
+            // raw Maia while retaining that argmax. Measure after float rounding.
+            auto& moves=out.ranked;
+            int index=Board::moveToIndex(pool[pick].move);
+            if(!x.forced && !x.book && !win && !save && !x.emergency && !result.expired) {
+                // Narrow further to sound alternatives before applying extreme styles.
+                double preference=-1e9;
+                const int sampled=index;
+                for(const auto& c:out.lines) if(c.safe && c.score() && c.loss<=.015) {
+                    const int id=Board::moveToIndex(c.move);
+                    const double style=p.fatigue>=.85?-c.effort:p.tilt>=.85?c.forcing:double(id==sampled);
+                    if(style>preference) {preference=style;index=id;}
+                }
+            }
+            for(const auto& c:out.lines) if(Board::moveToIndex(c.move)==index) x.book=c.family;
             auto& logits=out.prediction.moveLogits;
             logits.fill(-std::numeric_limits<float>::infinity());
-            for(size_t i=0;i<moves.size();++i) {
-                auto& m=moves[i];
-                const double relative=i<above?0:(m.logit-peak-level)/temp;
-                const float z=i==chosen?0.f:static_cast<float>(std::clamp(relative,-65504.,-.0001));
-                logits[Board::moveToIndex(m.move)]=z;
-                m.logit=z;
+            x.klLimit=.45+.35*scale;
+            for(double weight:{1.,.5,.25,0.}) {
+                if(result.expired && !count && weight>0) continue;
+                moves=raw;
+                for(auto& m:moves) {
+                    for(const auto& a:pool) if(Board::moveToIndex(a.move)==Board::moveToIndex(m.move))
+                        m.logit+=weight*(a.logit*x.temperature-m.logit);
+                    m.logit=(m.logit-raw.front().logit)/(1-weight*(1-x.temperature));
+                }
+                normalize(moves);
+                size_t chosen=0;
+                while(Board::moveToIndex(moves[chosen].move)!=index) ++chosen;
+                double combined=moves[chosen].probability;
+                size_t above=0;
+                while(above<chosen && moves[above].probability>combined/(above+1))
+                    combined+=moves[above++].probability;
+                const double level=std::log(std::max(1e-300,combined/(above+1)));
+                for(size_t i=0;i<moves.size();++i) {
+                    auto& m=moves[i];
+                    double relative=i<above?0:std::log(std::max(1e-300,m.probability))-level;
+                    const float z=i==chosen?0.f:static_cast<float>(std::clamp(relative,-65504.,-.0001));
+                    logits[Board::moveToIndex(m.move)]=z;
+                    m.logit=z;
+                }
+                normalize(moves);
+                x.divergence=x.kl=0;
+                double h=0,h0=0;
+                for(const auto& r:raw) for(const auto& m:moves)
+                    if(Board::moveToIndex(r.move)==Board::moveToIndex(m.move)) {
+                        x.divergence+=.5*std::abs(m.probability-r.probability);
+                        if(r.probability>0) h0-=r.probability*std::log(r.probability);
+                        if(m.probability>0) {
+                            h-=m.probability*std::log(m.probability);
+                            x.kl+=m.probability*(std::log(m.probability)-std::log(raw.front().probability)
+                                -(r.logit-raw.front().logit));
+                        }
+                    }
+                x.ratio=h0>0?h/h0:1;
+                if(x.forced || x.book || x.kl<=x.klLimit) break;
             }
-            normalize(moves);
-            for(const auto& r:raw) for(const auto& m:moves)
-                if(Board::moveToIndex(r.move)==Board::moveToIndex(m.move))
-                    x.divergence+=.5*std::abs(m.probability-r.probability);
         }
 
         std::shared_ptr<Analysis> run(const Board& b) {
@@ -650,13 +818,17 @@ class MaiaEngine {
             out->prediction.valueLogits = base->valueLogits;
             const auto raw=rank(legal,base->moveLogits);
             out->raw=raw.front().move;
-            const int lift=static_cast<int>(40+100*strength(self));
-            const int lifted=std::min(5000,self+lift);
-            auto high=lifted==self?nullptr:predict(b,0,lifted,opponent);
+            const auto& side=engine.sides[b.whiteToMove];
+            const auto mode=context(b,side,engine.stats,engine.interval,engine.salt,self,out->expected,0,0);
+            const int lift=self>=1400?(mode.convert || mode.refute || side.psi.flow>.65?250:150):
+                static_cast<int>(40+100*strength(self));
+            const int lifted=std::min(2600,self+lift);
+            const auto speed=[&]{return engine.cfg.latency?*engine.cfg.latency:0.;};
+            auto high=lifted<=self || speed()>18?nullptr:predict(b,0,lifted,opponent);
             if(result.failed) return {};
             if(high) for(const auto& m:legal) {
                 const int i=Board::moveToIndex(m);
-                base->moveLogits[i]=static_cast<float>(.6*base->moveLogits[i]+.4*high->moveLogits[i]);
+                base->moveLogits[i]=static_cast<float>(.65*base->moveLogits[i]+.35*high->moveLogits[i]);
             }
             const auto stronger=high?rank(legal,high->moveLogits):raw;
             out->ranked=rank(legal,base->moveLogits);
@@ -665,11 +837,38 @@ class MaiaEngine {
             auto& x=out->mind;
             x=context(b,engine.sides[b.whiteToMove],engine.stats,engine.interval,engine.salt,
                       self,out->expected,h,out->ranked.front().probability);
+            if(engine.cfg.latency) x.depth=std::min(x.depth,2);
+            if(speed()>15) x.depth=1;
+            x.rootOnly=speed()>45;
+            if(engine.cfg.latency) x.limit=speed()>45?6:speed()>15?3:4;
+            const bool early=engine.cfg.openings && x.ply<=(self<1400?6:15) && x.map.pieces>=20;
+            const auto* entries=early?lookup(x.map.zobrist):std::end(book);
+            if(early && x.ply<=5 && !gain(b,out->ranked.front().move)) x.reflex=false;
             for(const auto& m:out->ranked) {
-                if(m.probability<.015 || int(out->lines.size())>=std::min(engine.cfg.candidates,x.limit)) break;
+                int family=0;
+                double weight=0;
+                for(auto a=entries;a!=std::end(book) && a->key==x.map.zobrist;++a) {
+                    if(a->from!=m.move.from || a->to!=m.move.to) continue;
+                    const auto& prev=engine.stats.recent;
+                    const bool seen=std::find(prev.begin(),prev.end(),a->family)!=prev.end();
+                    const double mood=1+.25*(side.psi.flow-side.psi.fatigue)*(a->family%2?1:-1);
+                    const double w=mood*(a->role=='B'?5.:1.)*(seen?.08:1.)*(.5+uniform64(engine.salt^a->family));
+                    if(w>weight){weight=w;family=a->family;}
+                }
+                const bool eligible=m.probability>=.012 && int(out->lines.size())<std::min(engine.cfg.candidates,x.limit);
+                if(!eligible && !family) {
+                    const auto child=b.makeMove(m.move);
+                    const bool mate=child.inCheck() && child.generateLegalMoves().empty();
+                    const bool rescue=x.map.pieces<=12 && out->expected<.5 &&
+                        (engine.occurrences(child.repetitionHash())>=2 || child.insufficientMaterial() ||
+                         scan(b,m.move,self).trap);
+                    if(!mate && !rescue) continue;
+                }
                 Candidate c;
                 c.move=m.move;
                 c.prior=m.probability;
+                c.family=family;
+                c.bookWeight=weight*(.2+std::sqrt(c.prior));
                 auto prob=[&](const auto& sorted) {
                     for(const auto& r:sorted)
                         if(Board::moveToIndex(m.move)==Board::moveToIndex(r.move)) return r.probability;
@@ -679,21 +878,53 @@ class MaiaEngine {
                 out->lines.push_back(std::move(c));
             }
             if(out->lines.empty()) return {};
-            first(b,*out);
+            if(std::any_of(out->lines.begin(),out->lines.end(),[](auto& c){return c.family!=0;})) {
+                for(auto& c:out->lines) if(!c.family) {
+                    const auto child=b.makeMove(c.move);
+                    if(child.inCheck() && child.generateLegalMoves().empty()) c.bookWeight=1;
+                }
+                for(auto& c:out->lines) if(c.bookWeight) {
+                    const auto v=scan(b,c.move,self);
+                    if(!v.mate && (v.risk>=150 || v.stale)) c.bookWeight=0;
+                }
+                auto& lines=out->lines;
+                if(std::none_of(lines.begin(),lines.end(),[](auto& c){return c.bookWeight>0;})) {
+                    for(auto& c:lines) c.family=0;
+                    lines.erase(std::remove_if(lines.begin(),lines.end(),[](auto& c){return c.prior<.012;}),lines.end());
+                    if(lines.empty()) return {};
+                } else {
+                lines.erase(std::remove_if(lines.begin(),lines.end(),[](auto& c){return !c.bookWeight;}),lines.end());
+                if(x.ply<2 && lines.size()>1) {
+                    const int prior=engine.stats.lastStart[b.whiteToMove];
+                    lines.erase(std::remove_if(lines.begin(),lines.end(),[&](const auto& c){
+                        return Board::moveToIndex(c.move)==prior;
+                    }),lines.end());
+                }
+                x.book=lines.front().family;
+                }
+                x.reflex=false;
+            }
+            if(!x.rootOnly && !x.book) first(b,*out);
             auto& top=out->lines.front();
             if(top.forcedLoss || (top.one && *top.one<out->expected-.12)) x.reflex=false;
-            if(x.depth>=2 && (!x.reflex || (top.one && b.makeMove(top.move).inCheck() && !top.forcedWin))) {
-                for(auto& c:out->lines) {
-                    if(x.reflex && &c!=&top) break;
-                    if(stop()) break;
-                    if(c.terminal!=Terminal::None || c.forcedLoss) continue;
-                    if(net(b.makeMove(c.move),self>=2200?4:self>=1800?3:2)) {
-                        c.forcedWin=true;
-                        c.one=c.worst=1;
-                        break;
+            if(!x.book && self>=1200) {
+                bool solved=false;
+                const int maxMate=self>=2200?4:self>=1800?3:2;
+                for(int depth=2;depth<=maxMate && !solved;++depth) {
+                    for(auto& c:out->lines) {
+                        if(stop()) break;
+                        if(c.terminal!=Terminal::None || c.forcedLoss) continue;
+                        const auto child=b.makeMove(c.move);
+                        if(child.inCheck() && net(child,depth)) {
+                            c.forcedWin=true;
+                            c.mateDistance=depth;
+                            c.one=c.worst=1;
+                            solved=true;
+                            break;
+                        }
                     }
                 }
-                for(size_t i=0;i<out->lines.size() && i<size_t(engine.cfg.deepCandidates);++i) {
+                for(size_t i=0;x.depth>=2 && i<out->lines.size() && i<size_t(engine.cfg.deepCandidates);++i) {
                     if(x.reflex || stop() || out->lines[i].forcedWin) break;
                     deepen(b,out->lines[i],x.depth);
                 }
@@ -714,6 +945,11 @@ public:
     }
     void reset() {
         sides[0]=sides[1]=Side{};
+        for(auto& s:sides) {
+            s.psi=cfg.initial;
+            s.psi.fatigue=std::max(s.psi.fatigue,stats.fatigue*.55);
+            s.psi.tilt=std::max(s.psi.tilt,stats.tilt*.5);
+        }
         lastMove.reset();
         interval=5;
         gameLoss=0;
@@ -783,7 +1019,7 @@ public:
     }
 
     Result analyze(const Board& board, int self, int opponent, const EvalFn& evaluate,
-                   std::optional<Clock::time_point> start = std::nullopt) {
+                   std::optional<Clock::time_point> start = std::nullopt,const BatchFn& batch={}) {
         Result result;
         const auto began = start ? *start : now();
         const auto deadline = began + cfg.budget;
@@ -801,7 +1037,7 @@ public:
         }
         if (!result.hit) {
             try {
-                Search search{*this, evaluate, deadline, self, opponentElo(self,sides[board.whiteToMove].accuracy), result};
+                Search search{*this, evaluate, deadline, self, opponentElo(self,sides[board.whiteToMove].accuracy), result,batch};
                 result.output = search.run(board);
             } catch (...) {
                 result.failed = true;

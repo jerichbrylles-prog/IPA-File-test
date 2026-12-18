@@ -7,10 +7,13 @@ extern "C"
 #ifdef _WIN32
 __declspec(dllexport)
 #endif
-int replay(const char* before, const char* previous, const char* fen, int elo, Infer infer, char* text, int capacity) {
+int replay(const char* before, const char* previous, const char* fen, int elo, Infer infer, char* text, int capacity, int mode) {
     using namespace cap;
     Settings settings;
     settings.budget=std::chrono::seconds(30); // NumPy replay is much slower than native execution.
+    if(mode==1) settings.initial.tilt=.9;
+    if(mode==2) settings.initial.fatigue=.9;
+    if(mode==3) settings.initial.flow=.9;
     MaiaEngine engine(settings);
     Board b;
     if(!Board::tryFromFEN(fen,b)) return 0;
@@ -39,16 +42,16 @@ int replay(const char* before, const char* previous, const char* fen, int elo, I
     }
     for(const auto& c:out.lines) {
         maximum=std::max(maximum,std::abs(c.bonus));
-        if(c.prior<.015 || maximum>.32 || out.lines.size()>size_t(x.limit) ||
+        if((!x.book && !c.forcedWin && !c.rescue && c.prior<.012) || maximum>.45 ||
            std::abs(sum-1)>1e-6 || (!x.sharp && c.brilliant)) return 0;
     }
     for(const auto& c:out.lines) if(Board::moveToIndex(c.move)==Board::moveToIndex(first.move)) {
         const int n=std::snprintf(text,size_t(capacity),
-            "%s,%s/%s,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%s%s%s%s%s,%d/%d/%d/%d,%.4f,%.4f,%.4f",
+            "%s,%s/%s,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%s%s%s%s%s,%d/%d/%d/%d,%.4f,%.4f,%.4f,%d,%.6f,%.6f,%d,%d,%d,%d",
             first.move.uci,x.map.band,x.map.name(),out.expected,c.score().value_or(out.expected),
             c.prior,first.probability,h,x.divergence,r.calls[3]?3:r.calls[2]?2:r.calls[1]?1:0,
-            x.state(),c.forcedWin?"+MATE":"",c.brilliant?"+BRILL!":"",c.trick?"+TRICK":"",c.miss?"+MISS":"",
-            r.calls[0],r.calls[1],r.calls[2],r.calls[3],x.temperature,c.loss,maximum);
+            x.state(),c.forcedWin?"+MATE":c.rescue?"+SAVE":"",c.brilliant?"+BRILL!":"",c.trick?"+TRICK":"",c.miss?"+MISS":"",
+            r.calls[0],r.calls[1],r.calls[2],r.calls[3],x.temperature,c.loss,maximum,x.book,x.kl,x.klLimit,int(x.forced),int(x.emergency),c.vision.risk,int(c.safe));
         return n>0 && n<capacity;
     }
     return 0;

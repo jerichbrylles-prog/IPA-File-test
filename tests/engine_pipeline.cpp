@@ -41,6 +41,7 @@ std::unique_ptr<Prediction> mock(const Board& b, float winLogit = 0,
 }
 Settings settings(int k, int deep) {
     Settings cfg;
+    cfg.openings=false;
     cfg.candidates = k;
     cfg.deepCandidates = deep;
     cfg.budget = 30s;
@@ -61,7 +62,7 @@ void wdlAndPolicy() {
     const auto e4 = play(start, "e2e4"), d4 = play(start, "d2d4");
     const auto eval = [&](const Tokens& t, int a, int b) {
         if (t == encode(start)) {
-            check(b == 1800 && (a == 1800 || a == 1885), "root rating pair");
+            check(b == 1800 && (a == 1800 || a == 1950), "root rating pair");
             return mock(start, 0, {{"e2e4", a == 1800 ? 1.0f : 2.0f}, {"d2d4",0.9f}});
         }
         check(a == 1800 && b == 1800, "reply ratings reversed");
@@ -77,9 +78,8 @@ void wdlAndPolicy() {
     check(out.lines[0].opponent.size() == 20 && close(out.lines[0].entropy,std::log(20.0)), "legal entropy");
     check(std::string_view(out.ranked.front().move.uci) == "d2d4", "reject one-ply blunder");
     check(out.ranked.front().probability < 0.99, "no fixed confidence");
-    const double adjusted = (1.4 - 0.9 + out.lines[0].bonus - out.lines[1].bonus -
-        out.mind.lambda*(out.lines[0].loss-out.mind.delta))/out.mind.temperature;
-    check(close(out.prediction.moveLogits[796], adjusted), "blended log odds adjusted by evaluated value");
+    check(!out.lines[0].safe && out.lines[1].safe && out.mind.forced &&
+          out.prediction.moveLogits[796]<0 && out.lines[0].loss>.49,"hard floor excludes blunder before sampling");
     std::array<bool,4352> legal{};
     double sum = 0;
     for (const auto& m : start.generateLegalMoves()) legal[Board::moveToIndex(m)] = true;
@@ -153,7 +153,7 @@ void terminalAndHistory() {
     ended("7k/8/8/8/8/8/3Q4/2K5 w - - 100 51",Terminal::FiftyMove,0.5);
     const auto mate = Board::fromFEN("7k/5Q2/6K1/8/8/8/8/8 w - - 0 1");
     auto outside = engine.analyze(mate,1500,1500,eval);
-    check(outside.output && !outside.output->lines[0].forcedWin, "outside mate never injected");
+    check(outside.output && mate.makeMove(outside.output->ranked[0].move).terminal()==Terminal::Checkmate, "exact mate exception");
     engine.reset();
     auto r = engine.analyze(mate,1500,1500,[&](const Tokens&,int,int){
         return mock(mate,0,{{"f7g7",2.f}});
@@ -428,7 +428,7 @@ void layers() {
     for(double v:{-1.,1.}) {
         bounds.nudges.fill(.06*v);
         bounds.clampBonus();
-        check(close(bounds.bonus,.32*v),"shared clamp, both signs");
+        check(close(bounds.bonus,.45*v),"shared clamp, both signs");
     }
     auto mid=start;
     mid.fullmove=13;
@@ -444,7 +444,7 @@ void layers() {
         MaiaEngine engine(settings(5,2));
         auto eval=[](const Tokens&,int,int){return mock(start);};
         auto result=engine.analyze(start,e,e,eval);
-        check(result.output && result.output->lines.size()==4 &&
+        check(result.output && result.output->lines.size()==5 &&
             (result.calls[3]?3:result.calls[2]?2:1)==x.depth,"L2 L3 actual depth");
         const auto& out=*result.output;
         check(std::any_of(out.lines.begin(),out.lines.end(),[&](const auto& c){
@@ -461,7 +461,7 @@ void layers() {
     auto ref=MaiaEngine(settings(5,2)).analyze(start,2200,2200,[](const Tokens&,int,int){
         return mock(start,0,{{"e2e4",2.f},{"d2d4",0.f},{"c2c4",-3.f}});
     });
-    check(ref.output && ref.output->mind.reflex && ref.calls[1]==1 && !ref.calls[2] &&
+    check(ref.output && ref.output->mind.reflex && ref.calls[1]==2 && !ref.calls[2] &&
           ref.output->lines.size()==2 && std::string_view(ref.output->ranked[0].move.uci)=="e2e4",
           "L2 L11 reflex + prior floor");
     const auto base=mind(2200,.51);
@@ -480,8 +480,8 @@ void layers() {
     s.predicted=.3;
     sharp=play(play(start,"e2e4"),"d7d5");
     auto checked=Board::fromFEN("4k3/8/8/8/8/8/4r3/4K3 w - - 0 30");
-    check(context(checked,s,{},5,1,2200,.55,2,.8).limit==5 &&
-          context(checked,s,{},5,1,1600,.55,2,.8).limit==4,"L14 sharp fifth slot");
+    check(context(checked,s,{},5,1,2200,.55,2,.8).limit==6 &&
+          context(checked,s,{},5,1,1600,.55,2,.8).limit==6,"L14 sharp fifth slot");
     check(base.canMiss(.51,0) && !base.canMiss(.51,1) && !mind(1200,.51).canMiss(.51,0) &&
           !mind(2200,.44).canMiss(.44,0) && !mind(2200,.55,s).canMiss(.55,0),"L9 miss window");
     auto won=mind(2200,.72);
@@ -610,7 +610,7 @@ void endings() {
         const auto e4=play(test,"e2e4");
         const auto eval=[&](const Tokens& t,int,int){
             if(t==encode(test)) return mock(test,0,{{"d2d4",.01f},{"e2e4",0.f}});
-            return mock(start,t==encode(e4)?.23f:0.f);
+            return mock(start,t==encode(e4)?.07f:0.f);
         };
         const auto r=engine.analyze(test,2200,2200,eval);
         if(!r.output || !r.output->lines[1].miss || std::string_view(r.output->ranked[0].move.uci)!="e2e4")
@@ -620,6 +620,134 @@ void endings() {
         check(engine.side(true).misses==1 && engine.side(true).focus==3,"L9 actual miss recovery");
     }
     check(triggered,"L9 seeded recoverable inaccuracy");
+}
+
+void replayGate() {
+    struct Evidence {
+        int elo;
+        double raw,old,current,tilt,fatigue,flow;
+        int changes;
+        double tactical;
+    };
+    constexpr Evidence measurements[]={
+#include "strength.inc"
+    };
+    for(auto r:measurements) {
+        check(r.current>=std::max(r.raw,r.old),"paired MIL mean EV floor");
+        if(r.elo>=1800) check(r.changes>0 && r.current-std::min(r.tilt,r.fatigue)<=.015,"stress EV");
+        if(r.elo>=2200) check(r.tactical>=.95,"conversion fixtures");
+    }
+    auto trap=Board::fromFEN("7k/5Q2/8/8/8/8/Pr6/K7 b - - 0 30");
+    auto m=move(trap,"b2b1");
+    check(scan(trap,m,2200).trap && play(trap.makeMove(m),"a1b1").terminal()==Terminal::Stalemate,
+          "L25 forced recapture stalemate rescue");
+}
+void strengthFirst() {
+    for(auto e:{400,999,1000,1399,1400,1799,1800,2199,2200,3500})
+        check(close(floorWidth(e),e<1000?.130:e<1400?.075:e<1800?.045:e<2200?.028:.018),"EV boundary");
+    check(utility(0,1800,.9)==0 && -utility(-.1,1800,.9)>utility(.1,1800,.9),"prospect asymmetry");
+    bool family[73]{};
+    for(const auto& row:book) family[row.family]=true;
+    for(int i=1;i<=72;++i) check(family[i],"opening family present");
+    for(auto m:start.generateLegalMoves()) {
+        auto child=start.makeMove(m);
+        for(auto r:child.generateLegalMoves()) {
+            const auto b=child.makeMove(r);
+            const auto k=classify(b).zobrist;
+            auto entry=lookup(k);
+            bool legal=false;
+            if(entry!=std::end(book) && entry->key==k)
+                for(auto a:b.generateLegalMoves()) legal|=a.from==entry->from && a.to==entry->to;
+            check(legal,"20x20 legal coverage");
+        }
+    }
+    auto uniform=[](const Tokens&,int,int){return mock(start);};
+    for(auto root:{start,play(start,"e2e4")}) {
+        SessionStats session;
+        int last=-1;
+        std::cout<<(root.whiteToMove?"White":"Black");
+        for(int g=0;g<20;++g) {
+            MaiaEngine engine;
+            engine.restore(session);
+            auto r=engine.analyze(root,2200,2200,uniform);
+            auto picked=r.output->ranked[0].move;
+            int id=Board::moveToIndex(picked);
+            std::cout<<" "<<picked.uci;
+            check(r.output->mind.book && id!=last && !(root.whiteToMove &&
+                (id==Board::moveToIndex(move(start,"g2g4")) || id==Board::moveToIndex(move(start,"f2f3")))),
+                "anti-repeat and opening restrictions");
+            engine.analyze(root.makeMove(picked),2200,2200,uniform);
+            session=engine.session();
+            check(session.lastStart[root.whiteToMove]==id,"actual opening stored");
+            session.complete(.02);
+            last=id;
+        }
+        std::cout<<"\n";
+    }
+    Psyche p;
+    SessionStats session;
+    double sums[5]{};
+    constexpr int games=100000;
+    for(int g=0;g<games;++g) {
+        p.fatigue*=.55;p.tilt*=.5;
+        double prev=.5;
+        for(int j=0;j<40;++j) {
+            auto seed=uint64_t(g)*40+j;
+            double v=clip(prev+.36*(uniform64(seed)-.5));
+            p.evolve(2000,prev,v,2*uniform64(seed+games),std::abs(prev-v)<.13,
+                uniform64(seed+42)<.04,.3,session.games,j%8,.45,.52);
+            for(double a:{p.confidence,p.tilt,p.flow,p.fatigue,p.anxiety,p.momentum,p.pride,p.grit})
+                if(!std::isfinite(a) || a<0 || a>1) throw std::logic_error("state drift");
+            prev=v;
+        }
+        session.complete(.04*uniform64(g));
+        if(!(std::abs(session.wave)<=1)) throw std::logic_error("OU drift");
+        sums[0]+=p.confidence;sums[1]+=p.tilt;sums[2]+=p.flow;sums[3]+=p.fatigue;sums[4]+=session.wave;
+    }
+    std::cout<<"100k simulated state trajectories C/tilt/flow/fatigue/form";
+    for(double a:sums) std::cout<<" "<<a/games;
+    std::cout<<"\n";
+    auto b=start;
+    b.fullmove=16;
+    double latency=48;
+    auto cfg=settings(6,2);cfg.latency=&latency;
+    const auto started=Clock::now();
+    for(int i=0;i<100;++i) {
+        MaiaEngine engine(cfg);
+        auto r=engine.analyze(b,2200,2200,uniform);
+        check(r.output && r.calls==std::array<int,4>{1,0,0,0},"slow single pass");
+    }
+    std::cout<<"Root-only mean ms "<<std::chrono::duration<double,std::milli>(Clock::now()-started).count()/100<<"\n";
+    latency=24;
+    MaiaEngine batched(cfg);
+    auto result=batched.analyze(b,2200,2200,uniform,std::nullopt,[](const std::vector<Board>& boards,int,int) {
+        Batch replies;
+        for(auto& pos:boards) replies.push_back(mock(pos));
+        return replies;
+    });
+    check(result.output && result.output->lines.size()==3 && result.calls==std::array<int,4>{1,1,0,0},
+          "one medium batch");
+    auto test=Board::fromFEN("4k3/8/8/2p5/8/8/8/3QK3 w - - 0 20");
+    auto hang=move(test,"d1d4");
+    check(scan(test,hang,2200).see==-900,"queen loss");
+    for(int elo:{1200,1600,1800,2200,2600,3500}) for(int mode=0;mode<4;++mode) {
+        auto st=settings(5,0);
+        st.initial.tilt=mode==1?.90:0;
+        st.initial.fatigue=mode==2?.90:0;
+        st.initial.flow=mode==3?.90:0;
+        MaiaEngine engine(st);
+        const auto r=engine.analyze(test,elo,elo,[&](const Tokens& t,int,int) {
+            if(t==encode(test)) return mock(test,0,{{"d1d4",1.f},{"d1a4",.9f},{"d1e2",.8f}});
+            return mock(test);
+        });
+        const auto& out=*r.output;
+        const auto& x=out.mind;
+        check(!x.emergency && x.temperature<=ceiling(elo) && std::isfinite(x.ratio) &&
+              (x.forced || x.kl<=x.klLimit),"stress temperature and KL");
+        for(auto& c:out.lines) if(c.move.to==out.ranked.front().move.to)
+            check(c.safe && c.vision.see>=0 && c.loss<=floorWidth(elo) && std::abs(c.bonus)<=.45,
+                  "stress safety");
+    }
 }
 
 void pollCost() {
@@ -657,6 +785,8 @@ int main() {
     run("Gated mating patterns", mating);
     run("Cognition", layers);
     run("Endgames and recovery", endings);
+    run("Real MIL evidence",replayGate);
+    run("Strength first",strengthFirst);
     run("Poll benchmark", pollCost);
     std::cout << checks << " checks, " << failures << " failures\n";
     return failures != 0;

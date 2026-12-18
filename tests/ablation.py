@@ -1,4 +1,4 @@
-"""Run python tests/ablation.py PATH_TO_REPLAY_LIBRARY OUTPUT.csv [CACHE_DIR].
+"""Run python tests/ablation.py V21_LIBRARY V20_LIBRARY OUTPUT.csv [CACHE_DIR].
 Build tests/ablation.cpp with cl /O2 /EHsc /LD /std:c++20 /Fe:replay.dll
 or clang++ -O2 -std=c++20 -shared -fPIC tests/ablation.cpp -o replay.so.
 Requires python-chess and the dependencies in maia_mil.py.
@@ -44,6 +44,18 @@ SUITE = {
     "Reflex": "e4 e5 Nf3 Nc6 Bb5 a6 Bxc6 dxc6 Nxe5 Qd4 Nf3 Qxe4+ Qe2 Qxe2+",
     "Recapture": "e4 e5 Nf3 Nc6 Bb5 a6 Bxc6",
     "Blunder": "e4 e5 Nf3 Nc6 Bc4 Nd4 Nxe5 Qg5",
+    "Fried Liver": "e4 e5 Nf3 Nc6 Bc4 Nf6 Ng5 d5 exd5",
+    "Stafford": "e4 e5 Nf3 Nf6 Nxe5 Nc6 Nxc6 dxc6",
+    "Englund": "d4 e5 dxe5 Nc6 Nf3 Qe7",
+    "Wayward Queen": "e4 e5 Qh5",
+    "Mate two": "4r2k/6pp/7N/3Q4/8/8/8/6K1 w - - 4 32",
+    "Stalemate trap": "7k/5Q2/8/8/8/8/Pr6/K7 b - - 0 30",
+    "Rescue": "7k/5K2/6Q1/8/8/8/r7/8 b - - 0 50",
+    "Anti-stalemate": "7k/5Q2/6K1/8/8/8/8/8 w - - 0 50",
+    "Hanging queen": "6k1/5ppp/8/3q4/2P5/8/5PPP/6K1 w - - 0 24",
+    "Fork": "3k3r/8/8/4N3/8/8/8/6K1 w - - 0 25",
+    "Check evasion": "4k2r/8/8/4N3/8/8/8/6K1 w - - 0 25",
+    "Pin": "4k3/4q3/8/8/8/8/8/4R1K1 w - - 0 25",
     "Forced mate": "f3 e5 g4",
 }
 
@@ -66,7 +78,11 @@ def index(b, m):
     return 64*(m.from_square ^ mask) + (m.to_square ^ mask)
 
 
-def run(lib, output, cache=None):
+def run(lib, baseline, output, cache=None):
+    for name, line in list(SUITE.items()):
+        if name.startswith("Quiet"):
+            for j in range(1, 5):
+                SUITE[name+str(j)] = " ".join(line.split()[:-j])
     boards = [(name, position(line)) for name, line in SUITE.items()]
     if cache:
         cache.mkdir(parents=True, exist_ok=True)
@@ -98,16 +114,18 @@ def run(lib, output, cache=None):
             return 0
 
     lib.replay.argtypes = [ct.c_char_p, ct.c_char_p, ct.c_char_p, ct.c_int, type(callback), ct.c_char_p, ct.c_int]
+    baseline.replay.argtypes = lib.replay.argtypes
+    lib.replay.argtypes = baseline.replay.argtypes+[ct.c_int]
     with open(output, "w", newline="", encoding="utf8") as f:
         w = csv.writer(f)
         w.writerow(("position,side,elo,raw,rawE,rawH,rank,rawP,pick,eco,E,EV,blendP,pickP,H,TV,"
-                    "depth,tags,calls,T,loss,maxBonus,verdict,FEN").split(","))
+                    "depth,tags,calls,T,loss,maxBonus,family,KL,limit,forced,emergency,risk,safe,verdict,FEN,old,rawEV,oldEV,newEV,tilt,fatigue,flow,tiltEV,fatigueEV,flowEV,stressRisk").split(","))
         for name, b in boards:
             t = np.zeros((1, 64, 96), dtype=np.float32)
             for s, pc in b.piece_map().items():
                 t[0, s if b.turn else s ^ 56, pc.piece_type-1+6*(pc.color != b.turn)::12] = 1
             legal = sorted(b.legal_moves, key=lambda m: index(b, m))
-            for elo in (600, 1200, 1600, 2200, 2600):
+            for elo in (800, 1200, 1600, 1800, 2200, 2600):
                 logits, wdl = model(t, elo, elo)
                 p = softmax(np.array([logits[index(b, m)] for m in legal], dtype=float))
                 order = np.argsort(-p, kind="stable").tolist()
@@ -120,9 +138,33 @@ def run(lib, output, cache=None):
                     previous = history.fen().encode()
                     history.pop()
                     before = history.fen().encode()
-                if not lib.replay(before, previous, b.fen().encode(), elo, callback, buf, len(buf)):
-                    raise ValueError((name, elo))
-                fields = buf.value.decode().split(",")
+                def play(engine, *args):
+                    if not engine.replay(before,previous,b.fen().encode(),elo,callback,buf,len(buf),*args):
+                        raise ValueError((name, elo, args))
+                    return buf.value.decode().split(",")
+
+                def value(move):
+                    child = b.copy()
+                    child.push_uci(move)
+                    if child.is_checkmate():
+                        return 1.
+                    if child.legal_moves.count()==1:
+                        forced = child.copy()
+                        forced.push(next(iter(child.legal_moves)))
+                        if forced.is_stalemate():
+                            return .5
+                    if child.is_game_over():
+                        return .5
+                    tokens = np.zeros_like(t)
+                    for sq, piece in child.piece_map().items():
+                        col = piece.piece_type-1+6*(piece.color != child.turn)
+                        tokens[0, sq if child.turn else sq ^ 56, col::12] = 1
+                    v1 = softmax(model(tokens, elo, elo)[1])
+                    return float(v1[0]+.5*v1[1])
+
+                old = play(baseline)[0]
+                fields = play(lib,0)
+                stress = [play(lib,k) for k in (1,2,3)] if elo>=1800 else [fields]*3
                 m = b.parse_uci(fields[0])
                 i = legal.index(m)
                 child = b.copy()
@@ -138,12 +180,17 @@ def run(lib, output, cache=None):
                     assert "BRILL" not in fields[9]
                 row = [name, "w" if b.turn else "b", elo, legal[order[0]].uci(),
                        round(float(v[2]+.5*v[1]), 4), round(entr(p).sum(), 4),
-                       order.index(i)+1, round(p[i], 4), *fields, verdict, b.fen()]
+                       order.index(i)+1, round(p[i], 4), *fields, verdict, b.fen(),old,
+                       value(legal[order[0]].uci()),value(old),value(m.uci()),
+                       *(x[0] for x in stress),*(value(x[0]) for x in stress),
+                       max(int(x[-2]) for x in stress)]
                 w.writerow(row)
                 f.flush()
                 print(*row[:-1], flush=True)
 
 
 if __name__ == "__main__":
-    run(ct.CDLL(str(Path(sys.argv[1]).resolve())), sys.argv[2],
-        Path(sys.argv[3]) if len(sys.argv) > 3 else None)
+    run(ct.CDLL(str(Path(sys.argv[1]).resolve())),ct.CDLL(str(Path(sys.argv[2]).resolve())),
+        sys.argv[3],Path(sys.argv[4]) if len(sys.argv)>4 else None)
+    from strength import verify
+    verify(sys.argv[3])

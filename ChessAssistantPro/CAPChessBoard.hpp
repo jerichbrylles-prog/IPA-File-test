@@ -206,6 +206,11 @@ struct Board {
     std::vector<Move> generateLegalMoves() const {
         std::vector<Move> moves;
         moves.reserve(80);
+        generateInto(moves);
+        return moves;
+    }
+
+    template<class List> void generateInto(List& moves) const {
         bool us = whiteToMove;
         for (int from = 0; from < 64; from++) {
             Piece p = sq[from];
@@ -327,7 +332,6 @@ struct Board {
             }
         }
         for (auto& move : moves) move.whiteToMove = us;
-        return moves;
     }
 
     // A mate can still be constructed with two knights or opposite-color

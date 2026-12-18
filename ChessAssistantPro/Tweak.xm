@@ -223,26 +223,84 @@ static Provider CAPOutput(const cap::Prediction& p, MLMultiArrayDataType policyT
     return err ? nil : fp;
 }
 
+// Verified host BL at 0x63d18 to the model factory stub.
+using LoadModel = MLModel *(*)(id, SEL, NSURL *, MLModelConfiguration *, NSError **);
+static IMP capFactory;
+static char capSource,capCPU;
+static std::atomic<uint64_t> capTicket{0};
+static MLModel *CAPLoad(id cls,SEL sel,NSURL *url,MLModelConfiguration *cfg,NSError **err) {
+    const auto load=reinterpret_cast<LoadModel>(capFactory);
+    if(reinterpret_cast<uintptr_t>(__builtin_return_address(0))!=capImage+0x63d1c ||
+       !capEnabled.load() || !cfg || cfg.computeUnits!=MLComputeUnitsCPUOnly)
+        return load(cls,sel,url,cfg,err);
+    @try {
+        MLModelConfiguration *fast=[cfg copy];
+        fast.computeUnits=MLComputeUnitsAll;
+        NSError *error=nil;
+        MLModel *model=load(cls,sel,url,fast,&error);
+        if(model && !error) {
+            objc_setAssociatedObject(model,&capSource,@[url,[cfg copy]],OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return model;
+        }
+    } @catch(NSException *exception) { (void)exception; }
+    return load(cls,sel,url,cfg,err);
+}
+
+static std::unique_ptr<cap::Prediction> CAPDecode(Provider raw,MLMultiArrayDataType policy,
+                                                  MLMultiArrayDataType value) {
+    MLMultiArray *moves=CAPArray(raw,@"move_logits",@[@1,@4352]);
+    MLMultiArray *wdl=CAPArray(raw,@"value_logits",@[@1,@3]);
+    if(!moves || !wdl || moves.dataType!=policy || wdl.dataType!=value) return {};
+    auto p=std::make_unique<cap::Prediction>();
+    if(!CAPRead(moves,p->moveLogits) || !CAPRead(wdl,p->valueLogits) ||
+       !cap::expectedScore(p->valueLogits) || !std::all_of(p->moveLogits.begin(),p->moveLogits.end(),
+            [](float v){return std::isfinite(v);})) return {};
+    return p;
+}
+
 struct CAPStream {
+    double latency=0,last=0;
+    int a=0,b=0;
+    std::unique_ptr<cap::Tokens> future;
+    std::unique_ptr<cap::Prediction> prefetch;
+    dispatch_queue_t queue=dispatch_queue_create("cap.ponder",dispatch_queue_attr_make_with_qos_class(
+        DISPATCH_QUEUE_SERIAL,QOS_CLASS_UTILITY,0));
+    void record(cap::Clock::time_point began) {
+        last=std::chrono::duration<double,std::milli>(cap::Clock::now()-began).count();
+        latency=latency?.75*latency+.25*last:last;
+    }
     std::mutex mutex;
     cap::MaiaEngine engine;
     unsigned saved = 0;
+    std::array<int,4> written{};
     CAPStream() {
         cap::Settings cfg;
+        cfg.budget=std::chrono::milliseconds(85);
+        cfg.latency=&latency;
         arc4random_buf(&cfg.seed, sizeof(cfg.seed));
         engine = cap::MaiaEngine(cfg);
         NSDictionary *d = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"CAP.Session.v1"];
         cap::SessionStats stats{[d[@"mean"] doubleValue], [d[@"form"] doubleValue], [d[@"games"] unsignedIntValue]};
         if (stats.meanLoss >= 0 && stats.meanLoss <= 1 && std::abs(stats.form) <= .2) {
+            stats.wave=std::clamp([d[@"wave"] doubleValue],-1.,1.);
+            stats.tilt=cap::clip([d[@"tilt"] doubleValue]);
+            stats.fatigue=cap::clip([d[@"fatigue"] doubleValue]);
+            NSArray *recent=d[@"recent"];
+            if(recent.count==4) for(unsigned i=0;i<4;++i) stats.recent[i]=[recent[i] intValue];
+            stats.lastStart[0]=[d[@"black"] intValue];
+            stats.lastStart[1]=[d[@"white"] intValue];
+            written=stats.recent;
             engine.restore(stats);
             saved = stats.games;
         }
     }
     void persist() {
         const auto s = engine.session();
-        if (saved == s.games) return;
+        if (saved == s.games && written==s.recent) return;
+        written=s.recent;
         [NSUserDefaults.standardUserDefaults setObject:@{
-            @"mean": @(s.meanLoss), @"form": @(s.form), @"games": @(s.games)
+            @"mean": @(s.meanLoss), @"form": @(s.form), @"games": @(s.games), @"wave": @(s.wave), @"tilt": @(s.tilt), @"fatigue": @(s.fatigue),
+            @"black": @(s.lastStart[0]), @"white": @(s.lastStart[1]), @"recent": @[@(s.recent[0]),@(s.recent[1]),@(s.recent[2]),@(s.recent[3])]
         } forKey:@"CAP.Session.v1"];
         saved = s.games;
     }
@@ -256,12 +314,12 @@ struct CAPFallback {
     NSError *error = nil;
 };
 
-static void CAPReport(const cap::Result& r, const char *source, const char *observed,
+static void CAPReport(const cap::Result& r, const char *source, const char *observed, double callMs, const char *units,
                       cap::Clock::time_point start) {
     if (r.hit || !r.output) return;
     const auto& out = *r.output;
     if (out.ranked.empty()) {
-        CAPUILog([NSString stringWithFormat:@"[MAIA-20L+] terminal=%d last=%s", int(out.terminal), observed]);
+        CAPUILog([NSString stringWithFormat:@"[MAIA-36L] terminal=%d last=%s", int(out.terminal), observed]);
         return;
     }
     const auto& x = out.mind;
@@ -272,9 +330,9 @@ static void CAPReport(const cap::Result& r, const char *source, const char *obse
         if (cap::Board::moveToIndex(c.move) != cap::Board::moveToIndex(pick.move)) continue;
         const double ms = std::chrono::duration<double,std::milli>(cap::Clock::now()-start).count();
         CAPUILog([NSString stringWithFormat:
-            @"[MAIA-20L+] E=%d/%d V=%.3f H=%.2f T=%.2f st=%s ph=%s sty=%s opp=%s eco=%s/%s "
+            @"[MAIA-36L] E=%d/%d cu=%s call=%.2f op=%d psi=%.2f/%.2f/%.2f/%.2f kl=%.3f emergency=%d V=%.3f H=%.2f T=%.2f st=%s ph=%s sty=%s opp=%s eco=%s/%s "
              "p=%d/%d/%d/%d raw=%s -> pick=%s(dEV=%.3f%s%s%s%s) %.2fms%s TV=%.3f last=%s fen=%s",
-            x.elo,x.effective,out.expected,x.entropy,x.temperature,x.state(),x.phase(),
+            x.elo,x.effective,units,callMs,x.book,x.psi.confidence,x.psi.tilt,x.psi.flow,x.psi.fatigue,x.kl,int(x.emergency),out.expected,x.entropy,x.temperature,x.state(),x.phase(),
             styles[int(x.style)],profiles[int(x.opponent)],x.map.band,x.map.name(),
             r.calls[0],r.calls[1],r.calls[2],r.calls[3],out.raw.uci,pick.move.uci,c.loss,
             c.brilliant?" BRILL!":"",c.trick?" TRICK":"",c.miss?" MISS":"",c.forcedWin?" MATE":"",
@@ -285,6 +343,7 @@ static void CAPReport(const cap::Result& r, const char *source, const char *obse
 
 static Provider CAPAnalyze(MLModel *model, SEL selector, Provider input,
                            const CAPSnapshot& snapshot, CAPFallback& fallback) {
+    const auto requestTicket=capTicket.load();
     const auto start = cap::Clock::now();
     const auto generation = capGeneration.load();
     const auto original = reinterpret_cast<Predict>(capPrediction);
@@ -308,9 +367,10 @@ static Provider CAPAnalyze(MLModel *model, SEL selector, Provider input,
     if (!CAPRead(tokens, *data)) return nil;
 
     static CAPStream stream;
-    std::unique_lock<std::mutex> lock(stream.mutex, std::try_to_lock);
-    if (!lock.owns_lock()) return nil; // No lock held while waiting on another request.
+    std::unique_lock<std::mutex> lock(stream.mutex);
+
     if (stream.generation != generation || stream.model != model) {
+        stream.prefetch.reset();
         stream.engine.reset();
         stream.generation = generation;
         stream.model = model;
@@ -327,32 +387,82 @@ static Provider CAPAnalyze(MLModel *model, SEL selector, Provider input,
     const auto deadline = start + stream.engine.budget();
     const auto active = [&] { return capEnabled.load() && capGeneration.load() == generation; };
     bool firstCall = true;
-    auto evaluate = [&](const cap::Tokens& t, int a, int b) -> std::unique_ptr<cap::Prediction> {
+    auto predict = [&](const cap::Tokens& t, int a, int b) -> std::unique_ptr<cap::Prediction> {
         @autoreleasepool {
-            if (!active()) throw cap::InputRejected{};
-            const bool root = firstCall && a == selfElo && b == oppoElo;
-            firstCall = false;
-            Provider features = root ? input : CAPInput(t, a, b, tokens.dataType);
-            if (!features) throw cap::InputRejected{};
-            NSError *err = nil;
-            if (cap::Clock::now() >= deadline) throw cap::BudgetReached{};
-            Provider raw = original(model, selector, features, &err);
-            if (root) {
-                fallback.original = raw;
-                fallback.error = err;
-                fallback.attempted = true;
+            if(!active()) throw cap::InputRejected{};
+            if(firstCall && stream.prefetch && stream.a==a && stream.b==b && *stream.future==t) {
+                firstCall=false;
+                return std::move(stream.prefetch);
             }
-            if (!raw || err || !active()) return nullptr;
-            MLMultiArray *moves = CAPArray(raw, @"move_logits", @[@1,@4352]);
-            MLMultiArray *wdl = CAPArray(raw, @"value_logits", @[@1,@3]);
-            if (!moves || !wdl || moves.dataType != policy.dataType || wdl.dataType != value.dataType)
-                return nullptr;
-            auto p = std::make_unique<cap::Prediction>();
-            if (!CAPRead(moves, p->moveLogits) || !CAPRead(wdl, p->valueLogits)) return nullptr;
-            return p;
+            const bool root=firstCall && a==selfElo && b==oppoElo;
+            firstCall=false;
+            Provider features=root?input:CAPInput(t,a,b,tokens.dataType);
+            if(!features) throw cap::InputRejected{};
+            for(int attempt=0;attempt<2;++attempt) {
+                MLModel *target=static_cast<MLModel *>(objc_getAssociatedObject(model,&capCPU));
+                if(!target) target=model;
+                NSError *error=nil;
+                Provider raw=nil;
+                const auto began=cap::Clock::now();
+                if(!attempt && began>=deadline) throw cap::BudgetReached{};
+                @try { raw=original(target,selector,features,&error); }
+                @catch(NSException *exception) { (void)exception; }
+                stream.record(began);
+                auto decoded=raw && !error?CAPDecode(raw,policy.dataType,value.dataType):nullptr;
+                if(!decoded && !attempt && active()) {
+                    NSArray *source=objc_getAssociatedObject(model,&capSource);
+                    if(source) {
+                        objc_setAssociatedObject(model,&capSource,nil,OBJC_ASSOCIATION_ASSIGN);
+                        auto load=reinterpret_cast<LoadModel>(capFactory);
+                        MLModel *cpu=load(MLModel.class,@selector(modelWithContentsOfURL:configuration:error:),
+                                          source[0],source[1],nullptr);
+                        if(cpu) {
+                            objc_setAssociatedObject(model,&capCPU,cpu,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                            continue;
+                        }
+                    }
+                }
+                if(root) {
+                    fallback.original=decoded?raw:nil;
+                    fallback.error=error;
+                    fallback.attempted=true;
+                }
+                if(!active()) return {};
+                return decoded;
+            }
+            return {};
         }
     };
-    const auto r = stream.engine.analyze(*board, selfElo, oppoElo, evaluate, start);
+    auto batch=[&](const std::vector<cap::Board>& boards,int a,int b)->cap::Batch {
+        @autoreleasepool {
+            if(stream.latency>45 || !active()) return {};
+            @try {
+                NSMutableArray *requests=[NSMutableArray array];
+                auto buffer=std::make_unique<cap::Tokens>();
+                for(const auto& child:boards) {
+                    cap::Board::encodeTokens(child,buffer->data());
+                    Provider fp=CAPInput(*buffer,a,b,tokens.dataType);
+                    if(!fp) return {};
+                    [requests addObject:fp];
+                }
+                MLArrayBatchProvider *inputs=[[MLArrayBatchProvider alloc] initWithFeatureProviderArray:requests];
+                NSError *err=nil;
+                MLModel *target=objc_getAssociatedObject(model,&capCPU);
+                if(!target) target=model;
+                if(!active() || cap::Clock::now()>=deadline) return {};
+                id<MLBatchProvider> results=[target predictionsFromBatch:inputs options:[MLPredictionOptions new] error:&err];
+                if(err || !results || size_t(results.count)!=boards.size()) return {};
+                cap::Batch values;
+                for(NSInteger i=0;i<results.count;++i) {
+                    auto v=CAPDecode([results featuresAtIndex:i],policy.dataType,value.dataType);
+                    if(!v) return {};
+                    values.push_back(std::move(v));
+                }
+                return values;
+            } @catch(NSException *exception) { (void)exception;return {}; }
+        }
+    };
+    const auto r=stream.engine.analyze(*board,selfElo,oppoElo,predict,start,batch);
     if (!active()) return nil;
     if (r.output && r.output->terminal != cap::Terminal::None) {
         // At 0x642E8 the host treats nil as no move. Do not invent a policy
@@ -365,7 +475,41 @@ static Provider CAPAnalyze(MLModel *model, SEL selector, Provider input,
         ? CAPOutput(r.output->prediction, policy.dataType, value.dataType) : nil;
     if (!active()) return nil;
     if (!r.hit) stream.persist();
-    CAPReport(r, snapshot.className, stream.engine.observedQuality(), start);
+    CAPReport(r, snapshot.className, stream.engine.observedQuality(), stream.last, objc_getAssociatedObject(model,&capSource)?"ALL":"CPU", start);
+    if(output && !r.hit && !r.expired && stream.latency<=15 && !r.output->ranked.empty()) {
+        for(const auto& line:r.output->lines) {
+            if(line.opponent.empty() || cap::Board::moveToIndex(line.move)!=
+                cap::Board::moveToIndex(r.output->ranked.front().move)) continue;
+            const auto next=board->makeMove(line.move).makeMove(line.opponent.front().move);
+            const auto ticket=requestTicket;
+            const int opponent=cap::opponentElo(selfElo,stream.engine.side(next.whiteToMove).accuracy);
+            const auto dtype=tokens.dataType,pt=policy.dataType,vt=value.dataType;
+            dispatch_async(stream.queue,^{
+                @autoreleasepool {
+                    std::unique_lock<std::mutex> guard(stream.mutex,std::try_to_lock);
+                    if(!guard.owns_lock() || ticket!=capTicket.load() || !capEnabled.load() ||
+                       capGeneration.load()!=generation || model!=stream.model) return;
+                    @try {
+                        try {
+                            auto buffer=std::make_unique<cap::Tokens>();
+                            cap::Board::encodeTokens(next,buffer->data());
+                            Provider fp=CAPInput(*buffer,selfElo,opponent,dtype);
+                            if(!fp || ticket!=capTicket.load()) return;
+                            MLModel *cpu=objc_getAssociatedObject(model,&capCPU);
+                            NSError *err=nil;
+                            Provider prediction=original(cpu?cpu:model,selector,fp,&err);
+                            if(!err && prediction && ticket==capTicket.load()) {
+                                stream.prefetch=CAPDecode(prediction,pt,vt);
+                                stream.future=std::move(buffer);
+                                stream.a=selfElo;stream.b=opponent;
+                            }
+                        } catch(...) {}
+                    } @catch(NSException *exception) { (void)exception; }
+                }
+            });
+            break;
+        }
+    }
     return output;
 }
 
@@ -374,6 +518,7 @@ static Provider CAPHookedPrediction(MLModel *model, SEL sel, Provider features, 
     const auto original = reinterpret_cast<Predict>(capPrediction);
     if (!cap::routePrediction(caller - capImage, capEnabled.load(std::memory_order_relaxed)) ||
         capInMaiaHook) return original(model, sel, features, error);
+    ++capTicket;
     const CAPSnapshot snapshot = capPending;
     capPending = {};
 
@@ -512,6 +657,9 @@ __attribute__((constructor)) static void CAPStart() {
         Class model = [MLModel class];
         SEL predict = @selector(predictionFromFeatures:error:);
         if (!class_getInstanceMethod(model, predict)) return;
+        SEL factory=@selector(modelWithContentsOfURL:configuration:error:);
+        if(class_getClassMethod(model,factory))
+            MSHookMessageEx(object_getClass(model),factory,reinterpret_cast<IMP>(CAPLoad),&capFactory);
         CAPInstallCapture();
         MSHookMessageEx(model, predict, reinterpret_cast<IMP>(CAPHookedPrediction), &capPrediction);
         Class panel = objc_getClass("CHSettingsPanel");
