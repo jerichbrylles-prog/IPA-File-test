@@ -26,16 +26,17 @@ test:
 	  $(BUILD)/$$name; \
 	done
 
-$(DYLIB): Tweak.xm CAPForeground.hpp CAPChessBoard.hpp CAPMaiaEngine.hpp CAPPosition.hpp CAPHumanMind.hpp CAPDecision.hpp CAPSimulation.hpp CAPOpeningBook.hpp substrate.tbd Makefile
+$(DYLIB): Tweak.xm bulletdb.hpp bulletdb.mm CAPForeground.hpp CAPChessBoard.hpp CAPMaiaEngine.hpp CAPPosition.hpp CAPHumanMind.hpp CAPDecision.hpp CAPSimulation.hpp CAPOpeningBook.hpp substrate.tbd Makefile
 	@mkdir -p $(BUILD)
 ifeq ($(shell uname -s),Linux)
 	$(BIN)/clang++ --target=$(ARCHS)-apple-ios17.0 -isysroot "$(SDK)" -nostdinc++ \
 	  -isystem "$(SDK)/usr/include/c++/v1" -std=c++20 $(WARN) -Oz -fvisibility=hidden \
 	  -fobjc-arc -fblocks -x objective-c++ -c Tweak.xm -o $(BUILD)/Tweak.o
+	$(BIN)/clang++ --target=$(ARCHS)-apple-ios17.0 -isysroot "$(SDK)" -nostdinc++ -isystem "$(SDK)/usr/include/c++/v1" -std=c++20 $(WARN) -Oz -fvisibility=hidden -fobjc-arc -fblocks -c bulletdb.mm -o $(BUILD)/bulletdb.o
 	$(BIN)/ld64.lld -arch $(ARCHS) -dylib -dead_strip -x -platform_version ios 17.0 17.5 \
 	  -syslibroot "$(SDK)" -install_name @rpath/$(TWEAK).dylib -rpath @executable_path/Frameworks \
 	  -framework Foundation -framework UIKit -framework CoreML -framework QuartzCore \
-	  substrate.tbd -lc++ -lobjc -lSystem $(BUILD)/Tweak.o -o $@
+	  substrate.tbd -lc++ -lobjc -lSystem $(BUILD)/Tweak.o $(BUILD)/bulletdb.o -o $@
 	$(THEOS)/bin/ldid -S $@
 else
 	@test "$(xcrun --sdk iphoneos --show-sdk-version | cut -d. -f1)" -ge 17
@@ -43,7 +44,7 @@ else
 	  -Oz -fvisibility=hidden -fobjc-arc -fblocks -dynamiclib \
 	  -framework Foundation -framework UIKit -framework CoreML -framework QuartzCore \
 	  -Wl,-dead_strip,-x,-install_name,@rpath/$(TWEAK).dylib,-rpath,@executable_path/Frameworks \
-	  -x objective-c++ Tweak.xm -x none substrate.tbd -o $@
+	  -x objective-c++ Tweak.xm bulletdb.mm -x none substrate.tbd -o $@
 	codesign --force --sign - --timestamp=none $@
 	codesign --verify $@
 	@test "$$(xcrun lipo -archs $@)" = arm64
