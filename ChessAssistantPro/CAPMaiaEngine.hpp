@@ -1231,6 +1231,29 @@ class MaiaEngine {
             if(x.book) {
                 double draw=uniform64(key);
                 while(pick+1<pool.size() && (draw-=pool[pick].probability)>0) ++pick;
+                // E010 Keep a familiar beginner start or a clear developing
+                // tempo within the already certified, repetition-filtered book.
+                if(!x.forced && confidence>0 && !win && !save) {
+                    const auto favorite=raw.front().move;
+                    const bool familiar=self<1000 && x.ply<2 &&
+                        prior(pool[pick].move).probability<.08;
+                    const bool tempo=confidence>=.10 && raw.front().probability>=.35 &&
+                        pieceType(b.sq[favorite.from])==3 &&
+                        [&] {
+                            const auto next=b.makeMove(favorite);
+                            for(int sq=0;sq<64;++sq)
+                                if(isColor(b.sq[sq],!b.whiteToMove) && cp(b.sq[sq])>=300 &&
+                                   next.attackCount(sq,b.whiteToMove)>b.attackCount(sq,b.whiteToMove))
+                                    return true;
+                            return false;
+                        }();
+                    if(familiar || tempo) for(size_t i=0;i<pool.size();++i) {
+                        if(Board::moveToIndex(pool[i].move)!=Board::moveToIndex(favorite)) continue;
+                        const auto& f=candidate(pool[i]);
+                        if(f.safe && f.vision.risk==0 && f.loss<=.004) pick=i;
+                        break;
+                    }
+                }
             } else if(!x.forced && !x.reflex && !result.expired) {
                 const size_t k=size_t(std::clamp(int(std::lround(1.5+3.8*ambiguity*memory/5-1.1*p.fatigue)) /* E045 */,2,6));
                 if(pool.size()>k) pool.resize(k);
