@@ -1135,7 +1135,7 @@ class MaiaEngine {
                 // E018 Positive exponent preserves ordering before style changes.
                 const double gamma=.98+.04*scale;
                 // E002 c.bonus aggregates prospect, spatial, effort, persona and opponent terms.
-                const double utilityLogit=z0+.75*c.bonus-.06*c.anomaly+
+                const double utilityLogit=z0+.75*c.bonus+.10*c.nudges[37]-.06*c.anomaly+
                     policy::anchor(r.probability)-z0;
                 r.logit=gamma*z0+policy::envelope(utilityLogit-z0,.85-.25*scale)
                     -policy::lossPenalty(c.loss,x.delta,x.lambda);
@@ -1260,7 +1260,18 @@ class MaiaEngine {
                         const auto& c=candidate(r);
                         return c.bonus+(c.miss?.25:0.)-12*c.loss+.1*(p.tilt*c.forcing-p.fatigue*c.effort);
                     };
-                    if(candidate(*favorite).loss<=.004 && score(*choice)-score(*favorite)<=(.06+.04*scale)*(1+2*confidence))
+                    const auto& f=candidate(*favorite);
+                    const auto& alt=candidate(*choice);
+                    const auto prob=prior(choice->move).probability;
+                    const bool close=f.score() && alt.score() && std::abs(*f.score()-*alt.score())<=.012;
+                    const bool flexible=confidence<.22 && prob>=.14 &&
+                        prob>=raw[std::min<size_t>(2,raw.size()-1)].probability && close;
+                    const double retention=flexible?.018+.015*scale:(.06+.04*scale)*(1+2*confidence);
+                    // Exact ties have no unique favorite. Preserve the safe style draw.
+                    if(confidence>0 && f.safe && f.loss<=std::min(.004,floorWidth(self)) &&
+                       f.vision.see>=0 && f.vision.risk<std::min(150.,threshold) &&
+                       !f.vision.mated && !f.vision.stale && f.anomaly<.42 &&
+                       score(*choice)-score(*favorite)<=retention)
                         index=Board::moveToIndex(favorite->move);
                 }
             }
@@ -1291,7 +1302,7 @@ class MaiaEngine {
             }
             auto& logits=out.prediction.moveLogits;
             logits.fill(-std::numeric_limits<float>::infinity());
-            for(double weight:{1.,.5,.25,0.}) {
+            for(double weight:{1.,0.}) {
                 if(result.expired && !count && weight>0) continue;
                 moves=raw;
                 for(auto& m:moves) {
