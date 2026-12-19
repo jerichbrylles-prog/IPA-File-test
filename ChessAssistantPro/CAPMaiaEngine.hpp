@@ -1231,7 +1231,7 @@ class MaiaEngine {
             if(x.book) {
                 double draw=uniform64(key);
                 while(pick+1<pool.size() && (draw-=pool[pick].probability)>0) ++pick;
-                // E010 Keep a familiar beginner start or a clear developing
+                // Keep a familiar beginner start or a clear developing
                 // tempo within the already certified, repetition-filtered book.
                 if(!x.forced && confidence>0 && !win && !save) {
                     const auto favorite=raw.front().move;
