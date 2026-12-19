@@ -826,7 +826,7 @@ class MaiaEngine {
             }
             // Before accepting damage on the single-call path, scan the
             // remaining eligible Maia moves for a tactical escape.
-            if(x.rootOnly && !x.book && !win && !save && self>=1400 &&
+            if(x.rootOnly && !win && !save &&
                std::none_of(out.lines.begin(),out.lines.end(),[](const Candidate& c){return c.safe;})) {
                 // Check the whole legal set before declaring an unavoidable loss.
                 // Reuse root logits, no additional network inference.
@@ -1135,7 +1135,7 @@ class MaiaEngine {
                 // E018 Positive exponent preserves ordering before style changes.
                 const double gamma=.98+.04*scale;
                 // E002 c.bonus aggregates prospect, spatial, effort, persona and opponent terms.
-                const double utilityLogit=z0+c.bonus-.06*c.anomaly+
+                const double utilityLogit=z0+.75*c.bonus-.06*c.anomaly+
                     policy::anchor(r.probability)-z0;
                 r.logit=gamma*z0+policy::envelope(utilityLogit-z0,.85-.25*scale)
                     -policy::lossPenalty(c.loss,x.delta,x.lambda);
@@ -1200,7 +1200,7 @@ class MaiaEngine {
                 }
                 return mass+n*std::exp(logMean)>std::exp(-x.klLimit+.0002);
             };
-            if(!x.book && !win && !save && pool.size()>1 && std::any_of(pool.begin(),pool.end(),feasible))
+            if(!win && !save && pool.size()>1 && std::any_of(pool.begin(),pool.end(),feasible))
                 pool.erase(std::remove_if(pool.begin(),pool.end(),[&](auto& r){return !feasible(r);}),pool.end());
             const double deliberate=study::sig(4.5*(maxVoc-.04*(1-scale))); // E044
             const double saturation=std::tanh(totalEffort/memory); // E060
@@ -1260,7 +1260,7 @@ class MaiaEngine {
                         const auto& c=candidate(r);
                         return c.bonus+(c.miss?.25:0.)-12*c.loss+.1*(p.tilt*c.forcing-p.fatigue*c.effort);
                     };
-                    if(candidate(*favorite).loss<=.004 && score(*choice)-score(*favorite)<=(.005+.01*scale)*(1+2*confidence))
+                    if(candidate(*favorite).loss<=.004 && score(*choice)-score(*favorite)<=(.06+.04*scale)*(1+2*confidence))
                         index=Board::moveToIndex(favorite->move);
                 }
             }
@@ -1364,7 +1364,7 @@ class MaiaEngine {
                 // Temperature controls the draw. Do not turn a strong prior
                 // into near certainty on the host arrows just by sharpening it.
                 const bool spike=moves.front().probability>std::max(.985,raw.front().probability+1e-7);
-                if(!spike && (x.forced || x.book || (x.kl<=x.klLimit && x.ratio>=.68 && x.ratio<=1.28))) break;
+                if(!spike && x.kl<=x.klLimit && (x.forced || x.book || (x.ratio>=.68 && x.ratio<=1.28))) break;
             }
             if(!x.forced && !x.book) {
                 x.anomaly=clip(x.anomaly+.25*(x.ratio<.35 && confidence<.25));
