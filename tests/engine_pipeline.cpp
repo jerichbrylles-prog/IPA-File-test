@@ -1,5 +1,6 @@
 // Standalone C++17/20 regression tests. No Apple runtime required.
 #include "../ChessAssistantPro/CAPMaiaEngine.hpp"
+#include "../ChessAssistantPro/CAPForeground.hpp"
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
@@ -48,6 +49,28 @@ Settings settings(int k, int deep) {
     return cfg;
 }
 
+void lifecycle() {
+    Foreground f;
+    const auto cold=f.snapshot();
+    check(!f.permits(cold),"startup inactive");
+    f.transition(true);
+    const auto first=f.snapshot();
+    check(f.permits(first) && !f.permits(cold),"active request");
+    f.transition(true);
+    check(f.permits(first),"duplicate activation");
+    f.transition(false);
+    const auto suspended=f.snapshot();
+    check(!f.permits(first) && !f.permits(suspended),"invalidate queued prediction");
+    f.transition(false);
+    f.transition(true);
+    check(!f.permits(first) && !f.permits(suspended) && f.permits(f.snapshot()),"resume rejects stale work");
+    for(auto point:slider) check(opponentElo(point.elo,.5)==point.elo,"neutral opponent rating");
+    SessionStats recovery;
+    recovery.fatigue=1; recovery.tilt=1;
+    recovery.rest(60*38);
+    check(close(recovery.fatigue,std::exp(-1.)) && close(recovery.tilt,std::exp(-38./22.)),"E115 recovery");
+}
+
 void wdlAndPolicy() {
     check(*expectedScore({1000,0,-1000}) == 0, "loss");
     check(*expectedScore({0,1000,0}) == 0.5, "draw");
@@ -78,6 +101,7 @@ void wdlAndPolicy() {
     check(out.lines[0].opponent.size() == 20 && close(out.lines[0].entropy,std::log(20.0)), "legal entropy");
     check(std::string_view(out.ranked.front().move.uci) == "d2d4", "reject one-ply blunder");
     check(out.ranked.front().probability < 0.99, "no fixed confidence");
+    check(out.mind.js>=0 && out.mind.js<=std::log(2.),"E014 bounded JS");
     check(!out.lines[0].safe && out.lines[1].safe && out.mind.forced &&
           out.prediction.moveLogits[796]<0 && out.lines[0].loss>.49,"hard floor excludes blunder before sampling");
     std::array<bool,4352> legal{};
@@ -389,6 +413,18 @@ void openings() {
 }
 
 void mating() {
+    // Regression from the 3200 equal-rating MIL replay. Qg8+ is seventh.
+    {
+        auto b=Board::fromFEN("4r2k/6pp/7N/3Q4/8/8/8/6K1 w - - 4 32");
+        MaiaEngine e(settings(6,0));
+        auto r=e.analyze(b,3200,3200,[&](const Tokens&,int,int){
+            return mock(b,0,{{"h6f7",2.7f},{"d5d7",1.6f},{"h6f5",1.1f},{"d5f7",1.f},
+                             {"h6g4",.3f},{"d5d4",.2f},{"d5g8",0.f}});
+        });
+        check(r.output && std::string_view(r.output->ranked.front().move.uci)=="d5g8",
+              "short checking mate outside first six");
+    }
+
     struct Case { const char *name,*fen,*uci; int depth; };
     constexpr Case cases[]={
         {"Back-rank","6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 30","a1a8",1},
@@ -627,13 +663,13 @@ void replayGate() {
         int elo;
         double raw,old,current,tilt,fatigue,flow;
         int changes;
-        double tactical,previous,stress;
+        double tactical,previous,stress,v30;
     };
     constexpr Evidence measurements[]={
 #include "strength.inc"
     };
     for(auto r:measurements) {
-        check(r.current>=std::max(r.previous,r.old) && r.previous>=r.raw && r.current>r.raw,"paired MIL mean EV floor");
+        check(r.current>=std::max({r.previous,r.old,r.v30}) && (r.elo>2600 || r.previous>=r.raw) && r.current>r.raw,"paired MIL mean EV floor");
         if(r.elo>=1800) check(r.changes>0 && r.current-std::min({r.tilt,r.fatigue,r.flow,r.stress})<=.005,"stress EV");
         if(r.elo>=2200) check(r.tactical>=.95,"conversion fixtures");
     }
@@ -776,6 +812,7 @@ int main() {
         suite();
         std::cout << label << " " << checks-before << " checks\n";
     };
+    run("Foreground and calibration",lifecycle);
     run("WDL and policy", wdlAndPolicy);
     run("Search depth", depth);
     run("Terminal and history", terminalAndHistory);

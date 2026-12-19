@@ -32,20 +32,28 @@ def verify(path):
     names = {r["position"] for r in rows}
     require(len(names) >= 61 and set(checks) <= names, "incomplete suite")
     summary = []
-    for elo in (800,1200,1400,1600,1800,2000,2200,2400,2600):
+    ratings=(800,1200,1400,1600,1800,2000,2200,2400,2600,2800,3200)
+    require(len(rows)==len(names)*len(ratings),"rating coverage")
+    for elo in ratings:
         group = [r for r in rows if int(r["elo"]) == elo]
         require(len(group) == len(names) == len({r["position"] for r in group}), "missing or duplicate row")
         values = [mean(float(r[k]) for r in group) for k in
                   ("rawEV","oldEV","newEV","tiltEV","fatigueEV","flowEV")]
         raw,old,new,tilt,fatigue,flow = values
+        v30 = mean(float(r["v30EV"]) for r in group)
         previous = mean(float(r["v21EV"]) for r in group)
         stress = [mean(float(r[k]) for r in group) for k in
-                  ("anxietyEV","distractionEV","revengeEV","combinedEV")]
+                  ("anxietyEV","distractionEV","revengeEV","combinedEV","boredomEV","maxStressEV")]
         changes = sum(r["tilt"] != r["fatigue"] for r in group)
         quiet = [r for r in group if r["position"].startswith("Quiet")]
-        print(elo, "raw/v20/v21/v3/tilt/fatigue/flow/anxiety/distraction/revenge/all", *[round(x,6) for x in [raw,old,previous,new,tilt,fatigue,flow,*stress]], "style differences",changes)
-        require(all(0 <= a <= 1 for a in values), "EV bounds")
-        require(new >= max(previous,old) and previous >= raw and new > raw, f"EV regression at {elo}")
+        print(elo, "raw/v20/v21/v30/current/tilt/fatigue/flow/anxiety/distraction/revenge/all/boredom/max", *[round(x,6) for x in [raw,old,previous,v30,new,tilt,fatigue,flow,*stress]], "style differences",changes)
+        measured=[r for r in group if r["forced"]=="0"]
+        require(measured,"empty distribution sample")
+        print(elo,"non-forced",len(measured),"top1/3/5",*[sum(int(r["rank"])<=k for r in measured) for k in (1,3,5)],
+              "mean KL/JS",*[round(mean(float(r[k]) for r in measured),6) for k in ("KL","JS")])
+        require(all(-1e-8<=float(r["JS"])<=.693147181 for r in group), "JS bounds")
+        require(all(0 <= a <= 1 for a in [*values,previous,v30,*stress]), "EV bounds")
+        require(new >= max(previous,old,v30) and (elo>2600 or previous >= raw) and new > raw, f"EV regression at {elo}")
         require(len(quiet)>=15 and all("offer" not in r["verdict"] and "BRILL" not in r["tags"]
                                       for r in quiet), "quiet sacrifice")
         require(all(float(r["pickP"])<.99 or float(r["pickP"])<=float(r["rawP"])+.0001
@@ -62,7 +70,7 @@ def verify(path):
             if r["family"]=="0" and r["forced"]=="0":
                 require(-.00001<=float(r["KL"])<=float(r["limit"])+.000001, "KL bound")
             if elo>=1800:
-                picks = [r[k] for k in ("pick","tilt","fatigue","flow")]
+                picks = [r[k] for k in ("pick","tilt","fatigue","flow","maxStressMove")]
                 if name=="Stalemate trap":
                     require(all(m=="b2b1" for m in picks) and "SAVE" in r["tags"], "missed stalemate trap")
                 elif name in ("Forced mate","Mate two"):
@@ -78,7 +86,7 @@ def verify(path):
         rate=mean(tactical) if tactical else 1.
         if elo>=2200:
             require(rate>=.95, "tactical regression")
-        summary.append((elo,*values,changes,rate,previous,min(stress)))
+        summary.append((elo,*values,changes,rate,previous,min(stress),v30))
     return summary
 
 

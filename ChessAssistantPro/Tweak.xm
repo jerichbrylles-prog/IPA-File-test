@@ -10,6 +10,7 @@ extern "C" void MSHookMessageEx(Class, SEL, IMP, IMP *);
 #include <atomic>
 #include <mutex>
 #include "CAPMaiaEngine.hpp"
+#include "CAPForeground.hpp"
 
 // Only the two direct calls in the verified ARM64 image participate.
 // All other Objective-C messages keep their original behavior.
@@ -228,6 +229,25 @@ using LoadModel = MLModel *(*)(id, SEL, NSURL *, MLModelConfiguration *, NSError
 static IMP capFactory;
 static char capSource,capCPU;
 static std::atomic<uint64_t> capTicket{0};
+static cap::Foreground capForeground;
+
+// UIKit is read only on the main thread. Fail closed until initialized.
+static void CAPObserveForeground() {
+    NSNotificationCenter *center=NSNotificationCenter.defaultCenter;
+    for(NSString *name in @[UIApplicationWillResignActiveNotification,
+                            UIApplicationDidEnterBackgroundNotification,
+                            UIApplicationWillTerminateNotification]) {
+        [center addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *) {
+            capForeground.transition(false);
+            ++capTicket;
+        }];
+    }
+    [center addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil
+        usingBlock:^(NSNotification *) {
+            capForeground.transition(UIApplication.sharedApplication.applicationState==UIApplicationStateActive);
+        }];
+    capForeground.transition(UIApplication.sharedApplication.applicationState==UIApplicationStateActive);
+}
 static MLModel *CAPLoad(id cls,SEL sel,NSURL *url,MLModelConfiguration *cfg,NSError **err) {
     const auto load=reinterpret_cast<LoadModel>(capFactory);
     if(reinterpret_cast<uintptr_t>(__builtin_return_address(0))!=capImage+0x63d1c ||
@@ -263,6 +283,7 @@ struct CAPStream {
     int a=0,b=0;
     std::unique_ptr<cap::Tokens> future;
     std::unique_ptr<cap::Prediction> prefetch;
+    uint64_t prefetchEpoch=0;
     dispatch_queue_t queue=dispatch_queue_create("cap.ponder",dispatch_queue_attr_make_with_qos_class(
         DISPATCH_QUEUE_SERIAL,QOS_CLASS_UTILITY,0));
     void record(cap::Clock::time_point began) {
@@ -338,9 +359,9 @@ static void CAPReport(const cap::Result& r, const char *source, const char *obse
         if (cap::Board::moveToIndex(c.move) != cap::Board::moveToIndex(pick.move)) continue;
         const double ms = std::chrono::duration<double,std::milli>(cap::Clock::now()-start).count();
         CAPUILog([NSString stringWithFormat:
-            @"[MAIA-50L] E=%d/%d cu=%s call=%.2f op=%d psi=%.2f/%.2f/%.2f/%.2f/%.2f/%.2f kl=%.3f emergency=%d V=%.3f H=%.2f T=%.2f st=%s ph=%s sty=%s goal=%d anomaly=%.3f flags=%d opp=%s eco=%s/%s "
+            @"[MAIA-50L] E=%d/%d cu=%s call=%.2f op=%d psi=%.2f/%.2f/%.2f/%.2f/%.2f/%.2f kl=%.3f js=%.3f emergency=%d V=%.3f H=%.2f T=%.2f st=%s ph=%s sty=%s goal=%d anomaly=%.3f flags=%d opp=%s eco=%s/%s "
              "p=%d/%d/%d/%d raw=%s -> pick=%s(dEV=%.3f%s%s%s%s) tot=%.2fms%s TV=%.3f last=%s fen=%s",
-            x.elo,x.effective,units,callMs,x.book,x.psi.confidence,x.psi.tilt,x.psi.flow,x.psi.fatigue,x.psi.distraction,x.psi.anxiety,x.kl,int(x.emergency),out.expected,x.entropy,x.temperature,x.state(),x.phase(),
+            x.elo,x.effective,units,callMs,x.book,x.psi.confidence,x.psi.tilt,x.psi.flow,x.psi.fatigue,x.psi.distraction,x.psi.anxiety,x.kl,x.js,int(x.emergency),out.expected,x.entropy,x.temperature,x.state(),x.phase(),
             styles[x.persona.id],int(x.persona.goal),x.anomaly,x.flagged,profiles[int(x.opponent)],x.map.band,x.map.name(),
             r.calls[0],r.calls[1],r.calls[2],r.calls[3],out.raw.uci,pick.move.uci,c.loss,
             c.brilliant?" BRILL!":"",c.trick?" TRICK":"",c.miss?" MISS":"",c.forcedWin?" MATE":"",
@@ -352,6 +373,7 @@ static void CAPReport(const cap::Result& r, const char *source, const char *obse
 static Provider CAPAnalyze(MLModel *model, SEL selector, Provider input,
                            const CAPSnapshot& snapshot, CAPFallback& fallback) {
     const auto requestTicket=capTicket.load();
+    const auto epoch=capForeground.snapshot();
     const auto start = cap::Clock::now();
     const auto generation = capGeneration.load();
     const auto original = reinterpret_cast<Predict>(capPrediction);
@@ -398,7 +420,8 @@ static Provider CAPAnalyze(MLModel *model, SEL selector, Provider input,
     auto predict = [&](const cap::Tokens& t, int a, int b) -> std::unique_ptr<cap::Prediction> {
         @autoreleasepool {
             if(!active()) throw cap::InputRejected{};
-            if(firstCall && stream.prefetch && stream.a==a && stream.b==b && *stream.future==t) {
+            if(firstCall && stream.prefetch && capForeground.permits(stream.prefetchEpoch) &&
+               stream.a==a && stream.b==b && *stream.future==t) {
                 firstCall=false;
                 return std::move(stream.prefetch);
             }
@@ -417,7 +440,8 @@ static Provider CAPAnalyze(MLModel *model, SEL selector, Provider input,
                 @catch(NSException *exception) { (void)exception; }
                 stream.record(began);
                 auto decoded=raw && !error?CAPDecode(raw,policy.dataType,value.dataType):nullptr;
-                if(!decoded && !attempt && active()) {
+                // A lifecycle interruption is not evidence of permanent hardware failure.
+                if(!decoded && !attempt && active() && capForeground.permits(epoch)) {
                     NSArray *source=objc_getAssociatedObject(model,&capSource);
                     if(source) {
                         objc_setAssociatedObject(model,&capSource,nil,OBJC_ASSOCIATION_ASSIGN);
@@ -484,7 +508,8 @@ static Provider CAPAnalyze(MLModel *model, SEL selector, Provider input,
     if (!active()) return nil;
     if (!r.hit) stream.persist();
     CAPReport(r, snapshot.className, stream.engine.observedQuality(), stream.last, objc_getAssociatedObject(model,&capSource)?"ALL":"CPU", start);
-    if(output && !r.hit && !r.expired && stream.latency<=15 && !r.output->ranked.empty()) {
+    if(output && !r.hit && !r.expired && stream.latency<=15 && !r.output->ranked.empty() &&
+       capForeground.permits(epoch) && capTicket.load()==requestTicket) {
         for(const auto& line:r.output->lines) {
             if(line.opponent.empty() || cap::Board::moveToIndex(line.move)!=
                 cap::Board::moveToIndex(r.output->ranked.front().move)) continue;
@@ -495,7 +520,7 @@ static Provider CAPAnalyze(MLModel *model, SEL selector, Provider input,
             dispatch_async(stream.queue,^{
                 @autoreleasepool {
                     std::unique_lock<std::mutex> guard(stream.mutex,std::try_to_lock);
-                    if(!guard.owns_lock() || ticket!=capTicket.load() || !capEnabled.load() ||
+                    if(!guard.owns_lock() || !capForeground.permits(epoch) || ticket!=capTicket.load() || !capEnabled.load() ||
                        capGeneration.load()!=generation || model!=stream.model) return;
                     @try {
                         try {
@@ -505,8 +530,12 @@ static Provider CAPAnalyze(MLModel *model, SEL selector, Provider input,
                             if(!fp || ticket!=capTicket.load()) return;
                             MLModel *cpu=objc_getAssociatedObject(model,&capCPU);
                             NSError *err=nil;
+                            if(!capForeground.permits(epoch) || !capEnabled.load() ||
+                               capGeneration.load()!=generation || capTicket.load()!=ticket) return;
                             Provider prediction=original(cpu?cpu:model,selector,fp,&err);
-                            if(!err && prediction && ticket==capTicket.load()) {
+                            if(!err && prediction && ticket==capTicket.load() && capForeground.permits(epoch) &&
+                               capEnabled.load() && capGeneration.load()==generation) {
+                                stream.prefetchEpoch=epoch;
                                 stream.prefetch=CAPDecode(prediction,pt,vt);
                                 stream.future=std::move(buffer);
                                 stream.a=selfElo;stream.b=opponent;
@@ -659,6 +688,7 @@ __attribute__((constructor)) static void CAPStart() {
         capImage = CAPVerifiedImage();
         if (!capImage) return;
         capInAppLogEntries = [NSMutableArray new];
+        dispatch_async(dispatch_get_main_queue(), ^{ CAPObserveForeground(); });
         CAPRefreshToggle();
         [NSNotificationCenter.defaultCenter addObserverForName:NSUserDefaultsDidChangeNotification
             object:nil queue:nil usingBlock:^(NSNotification *) { CAPRefreshToggle(); }];

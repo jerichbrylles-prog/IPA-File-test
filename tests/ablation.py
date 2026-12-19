@@ -1,4 +1,4 @@
-"""Run python tests/ablation.py NEW_LIBRARY V20_LIBRARY OUTPUT.csv CACHE_DIR V21_LIBRARY.
+"""Run python tests/ablation.py NEW_LIBRARY V20_LIBRARY OUTPUT.csv CACHE_DIR V21_LIBRARY V30_LIBRARY.
 Build tests/ablation.cpp with cl /O2 /EHsc /LD /std:c++20 /Fe:replay.dll
 or clang++ -O2 -std=c++20 -shared -fPIC tests/ablation.cpp -o replay.so.
 Requires python-chess and the dependencies in maia_mil.py.
@@ -135,17 +135,19 @@ def run(lib, baseline, output, cache=None):
     lib.replay.argtypes = baseline.replay.argtypes+[ct.c_int]
     prior = ct.CDLL(str(Path(sys.argv[5]).resolve()))
     prior.replay.argtypes = lib.replay.argtypes
+    v30lib=ct.CDLL(str(Path(sys.argv[6]).resolve()))
+    v30lib.replay.argtypes=lib.replay.argtypes
     with open(output, "w", newline="", encoding="utf8") as f:
         w = csv.writer(f)
         w.writerow(("position,side,elo,raw,rawE,rawH,rank,rawP,pick,eco,E,EV,blendP,pickP,H,TV,"
-                    "depth,tags,calls,T,loss,maxBonus,family,KL,limit,forced,emergency,risk,safe,flag,anomaly,verdict,FEN,old,rawEV,oldEV,newEV,tilt,fatigue,flow,tiltEV,fatigueEV,flowEV,stressRisk,v21,v21EV,anxietyEV,distractionEV,revengeEV,combinedEV,stressFlags").split(","))
+                    "depth,tags,calls,T,loss,maxBonus,family,KL,limit,forced,emergency,risk,safe,flag,anomaly,JS,verdict,FEN,old,rawEV,oldEV,newEV,tilt,fatigue,flow,tiltEV,fatigueEV,flowEV,stressRisk,v21,v21EV,anxietyEV,distractionEV,revengeEV,combinedEV,stressFlags,v30,v30EV,boredomEV,maxStressEV,maxStressMove").split(","))
         for name, b in boards:
             memory.clear()
             t = np.zeros((1, 64, 96), dtype=np.float32)
             for s, pc in b.piece_map().items():
                 t[0, s if b.turn else s ^ 56, pc.piece_type-1+6*(pc.color != b.turn)::12] = 1
             legal = sorted(b.legal_moves, key=lambda m: index(b, m))
-            for elo in (800, 1200, 1400, 1600, 1800, 2000, 2200, 2400, 2600):
+            for elo in (800, 1200, 1400, 1600, 1800, 2000, 2200, 2400, 2600, 2800, 3200):
                 logits, wdl = model(t, elo, elo)
                 p = softmax(np.array([logits[index(b, m)] for m in legal], dtype=float))
                 order = np.argsort(-p, kind="stable").tolist()
@@ -184,8 +186,9 @@ def run(lib, baseline, output, cache=None):
 
                 old = play(baseline)[0]
                 v21 = play(prior,0)[0]
+                v30 = play(v30lib,0)[0]
                 fields = play(lib,0)
-                stress = [play(lib,k) for k in range(1,8)] if elo>=1400 else [fields]*7
+                stress = [play(lib,k) for k in range(1,10)] if elo>=1400 else [fields]*9
                 m = b.parse_uci(fields[0])
                 i = legal.index(m)
                 child = b.copy()
@@ -204,8 +207,9 @@ def run(lib, baseline, output, cache=None):
                        order.index(i)+1, round(p[i], 4), *fields, verdict, b.fen(),old,
                        value(legal[order[0]].uci()),value(old),value(m.uci()),
                        *(x[0] for x in stress[:3]),*(value(x[0]) for x in stress[:3]),
-                       max(int(x[-4]) for x in stress),v21,value(v21),
-                       *(value(x[0]) for x in stress[3:]),sum(int(x[-2]) for x in stress)]
+                       max(int(x[-5]) for x in stress),v21,value(v21),
+                       *(value(x[0]) for x in stress[3:7]),sum(int(x[-3]) for x in stress),
+                       v30,value(v30),value(stress[7][0]),value(stress[8][0]),stress[8][0]]
                 w.writerow(row)
                 f.flush()
                 print(*row[:-1], flush=True)

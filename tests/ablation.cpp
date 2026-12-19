@@ -17,6 +17,8 @@ int replay(const char* before, const char* previous, const char* fen, int elo, I
     if(mode==4) settings.initial.anxiety=.9;
     if(mode==5) settings.initial.distraction=.9;
     if(mode==6) settings.initial.revenge=.9;
+    if(mode==8) settings.initial.boredom=.9;
+    if(mode==9) settings.initial.tilt=settings.initial.fatigue=settings.initial.distraction=settings.initial.boredom=1.;
     if(mode==7) {
         auto& p=settings.initial;
         p.tilt=p.fatigue=p.anxiety=p.distraction=p.revenge=.9;
@@ -54,11 +56,11 @@ int replay(const char* before, const char* previous, const char* fen, int elo, I
     }
     for(const auto& c:out.lines) if(Board::moveToIndex(c.move)==Board::moveToIndex(first.move)) {
         const int n=std::snprintf(text,size_t(capacity),
-            "%s,%s/%s,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%s%s%s%s%s,%d/%d/%d/%d,%.4f,%.4f,%.4f,%d,%.6f,%.6f,%d,%d,%d,%d,%d,%.5f",
+            "%s,%s/%s,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%s%s%s%s%s,%d/%d/%d/%d,%.4f,%.4f,%.4f,%d,%.6f,%.6f,%d,%d,%d,%d,%d,%.5f,%.9f",
             first.move.uci,x.map.band,x.map.name(),out.expected,c.score().value_or(out.expected),
             c.prior,first.probability,h,x.divergence,r.calls[3]?3:r.calls[2]?2:r.calls[1]?1:0,
             x.state(),c.forcedWin?"+MATE":c.rescue?"+SAVE":"",c.brilliant?"+BRILL!":"",c.trick?"+TRICK":"",c.miss?"+MISS":"",
-            r.calls[0],r.calls[1],r.calls[2],r.calls[3],x.temperature,c.loss,maximum,x.book,x.kl,x.klLimit,int(x.forced),int(x.emergency),c.vision.risk,int(c.safe),x.flagged,x.anomaly);
+            r.calls[0],r.calls[1],r.calls[2],r.calls[3],x.temperature,c.loss,maximum,x.book,x.kl,x.klLimit,int(x.forced),int(x.emergency),c.vision.risk,int(c.safe),x.flagged,x.anomaly,x.js);
         return n>0 && n<capacity;
     }
     return 0;

@@ -81,8 +81,9 @@ struct SessionStats {
     std::array<uint64_t,8> history{};
     void rest(double seconds) {
         const double hours=std::clamp(seconds,0.,604800.)/3600.;
-        tilt*=std::exp(-hours);
-        fatigue*=std::exp(-hours/4);
+        // E115 Rest in minutes.
+        tilt*=std::exp(-60*hours/22);
+        fatigue*=std::exp(-60*hours/38);
         revenge*=std::exp(-hours/2);
     }
     void complete(double loss) {
@@ -111,6 +112,7 @@ struct Side {
         pressure+=a*(double(capture||check)-pressure);
         checks+=a*(double(check)-checks);
         for(const auto& m:forecast) if(Board::moveToIndex(m.move)==Board::moveToIndex(played)) {
+            // E161 Opponent surprisal.
             surprise=-std::log(std::max(.0001,m.probability))>3.2;
             if(surprise) {psi.anxiety=clip(psi.anxiety+.09);psi.distraction*=.25;}
             const double relative=m.probability/std::max(1e-12,forecast.front().probability);
@@ -128,7 +130,7 @@ struct Mind {
     int flagged=0;
     int book=0;
     bool emergency=false,forced=false,rootOnly=false;
-    double kl=0,ratio=1,klLimit=0;
+    double js=0,kl=0,ratio=1,klLimit=0;
     Map map;
     Style style{};
     Profile opponent{};
@@ -148,7 +150,7 @@ struct Mind {
     }
 };
 inline int opponentElo(int elo,double accuracy) {
-    return std::clamp(static_cast<int>(std::lround(elo+(accuracy-.5)*320)),600,2600);
+    return std::clamp(static_cast<int>(std::lround(elo+(accuracy-.5)*320)),400,3500);
 }
 inline Mind context(const Board& b,const Side& s,const SessionStats& stats,double interval,
                     uint64_t salt,int elo,double value,double entropy,double top) {
@@ -497,8 +499,7 @@ class MaiaEngine {
             return t == Terminal::Checkmate ? 0.0 : 0.5;
         }
 
-        // Verify only gated moves. Deeper board-only branches are proof of
-        // forcing checks, never a source of new root candidates.
+        // Verify forcing checks from Maia candidates within the node limit.
         unsigned nodes=0;
         bool net(const Board& child,int remaining) {
             if(stop() || ++nodes>500 || !child.inCheck()) return false;
@@ -920,18 +921,24 @@ class MaiaEngine {
                     m.logit=z;
                 }
                 normalize(moves);
-                x.divergence=x.kl=0;
+                x.divergence=x.kl=x.js=0;
                 double h=0,h0=0;
                 for(const auto& r:raw) for(const auto& m:moves)
                     if(Board::moveToIndex(r.move)==Board::moveToIndex(m.move)) {
+                        // E014 Jensen-Shannon divergence in nats with zero-mass limits.
+                        const auto mid=.5*(r.probability+m.probability);
+                        if(r.probability>0) x.js+=.5*r.probability*std::log(r.probability/mid);
+                        if(m.probability>0) x.js+=.5*m.probability*std::log(m.probability/mid);
                         x.divergence+=.5*std::abs(m.probability-r.probability);
                         if(r.probability>0) h0-=r.probability*std::log(r.probability);
                         if(m.probability>0) {
                             h-=m.probability*std::log(m.probability);
+                            // E013 KL using raw logits for tiny probabilities.
                             x.kl+=m.probability*(std::log(m.probability)-std::log(raw.front().probability)
                                 -(r.logit-raw.front().logit));
                         }
                     }
+                // E016 Entropy ratio, with a separate forced-zero convention.
                 x.ratio=h0>0?h/h0:1;
                 // Temperature controls the draw. Do not turn a strong prior
                 // into near certainty on the host arrows just by sharpening it.
@@ -1001,7 +1008,20 @@ class MaiaEngine {
                 const bool eligible=m.probability>=.012 && int(out->lines.size())<std::min(engine.cfg.candidates,x.limit);
                 if(!eligible && !family) {
                     const auto child=b.makeMove(m.move);
+                    // A checking move can fall just outside the short list. Verify a
+                    // one-reply mate before spending effort on longer lines.
                     const bool mate=child.inCheck() && child.generateLegalMoves().empty();
+                    if(!mate && self>=1400 && m.probability>=.012 && child.inCheck() &&
+                       child.generateLegalMoves().size()==1 && net(child,2)) {
+                        Candidate forced;
+                        forced.move=m.move;
+                        forced.prior=m.probability;
+                        forced.forcedWin=true;
+                        forced.mateDistance=2;
+                        forced.one=forced.worst=1;
+                        out->lines.push_back(std::move(forced));
+                        continue;
+                    }
                     const bool rescue=x.map.pieces<=12 && out->expected<.5 &&
                         (engine.occurrences(child.repetitionHash())>=2 || child.insufficientMaterial() ||
                          scan(b,m.move,self).trap);
@@ -1048,7 +1068,7 @@ class MaiaEngine {
                 }
                 x.reflex=false;
             }
-            if(!x.rootOnly && (!x.book || (x.ply>=2 && out->lines.size()>1 && speed()<=15))) first(b,*out);
+            if(!x.rootOnly && std::none_of(out->lines.begin(),out->lines.end(),[](auto& c){return c.forcedWin;}) && (!x.book || (x.ply>=2 && out->lines.size()>1 && speed()<=15))) first(b,*out);
             auto& top=out->lines.front();
             if(top.forcedLoss || (top.one && *top.one<out->expected-.12)) x.reflex=false;
             // Investigate strong policy/value disagreements instead of accepting a reflex.
