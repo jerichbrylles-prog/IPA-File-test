@@ -212,6 +212,25 @@ struct Board {
 
     template<class List> void generateInto(List& moves) const {
         bool us = whiteToMove;
+        // Only a king move, en passant or vacating a king ray can expose
+        // a new check. Cache the king and first blockers once per position.
+        const int king=findKing(us);
+        const bool checked=king<0 || isAttacked(king,!us);
+        uint64_t rays=0;
+        if(!checked) for(int dx=-1;dx<=1;++dx) for(int dy=-1;dy<=1;++dy) {
+            if(!dx && !dy) continue;
+            for(int f=king%8+dx,r=king/8+dy; f>=0 && f<8 && r>=0 && r<8; f+=dx,r+=dy) {
+                const int i=r*8+f;
+                if(sq[i]==EMPTY) continue;
+                rays|=uint64_t{1}<<i;
+                break;
+            }
+        }
+        const auto legal=[&](Move m) {
+            if(m.from==king || king<0) return isLegalAfterMove(m);
+            if(!checked && m.to!=epSquare && !(rays&(uint64_t{1}<<m.from))) return true;
+            return !makeMove(m).isAttacked(king,!us);
+        };
         for (int from = 0; from < 64; from++) {
             Piece p = sq[from];
             if (!isColor(p, us)) continue;
@@ -228,17 +247,17 @@ struct Board {
                     if ((fwd >> 3) == promoR) {
                         for (int pr : {5,4,3,2}) {
                             Move m{(uint8_t)from,(uint8_t)fwd,(uint8_t)pr}; m.toUCI();
-                            if (isLegalAfterMove(m)) moves.push_back(m);
+                            if (legal(m)) moves.push_back(m);
                         }
                     } else {
                         Move m{(uint8_t)from,(uint8_t)fwd,0}; m.toUCI();
-                        if (isLegalAfterMove(m)) moves.push_back(m);
+                        if (legal(m)) moves.push_back(m);
                         // Double push
                         if (fr == startR) {
                             int fwd2 = fwd + dir * 8;
                             if (sq[fwd2] == EMPTY) {
                                 Move m2{(uint8_t)from,(uint8_t)fwd2,0}; m2.toUCI();
-                                if (isLegalAfterMove(m2)) moves.push_back(m2);
+                                if (legal(m2)) moves.push_back(m2);
                             }
                         }
                     }
@@ -255,11 +274,11 @@ struct Board {
                     if ((to >> 3) == promoR) {
                         for (int pr : {5,4,3,2}) {
                             Move m{(uint8_t)from,(uint8_t)to,(uint8_t)pr}; m.toUCI();
-                            if (isLegalAfterMove(m)) moves.push_back(m);
+                            if (legal(m)) moves.push_back(m);
                         }
                     } else {
                         Move m{(uint8_t)from,(uint8_t)to,0}; m.toUCI();
-                        if (isLegalAfterMove(m)) moves.push_back(m);
+                        if (legal(m)) moves.push_back(m);
                     }
                 }
             }
@@ -272,7 +291,7 @@ struct Board {
                     if (abs(tf - ff) + abs(tr - fr) != 3) continue;
                     if (isColor(sq[to], us)) continue;
                     Move m{(uint8_t)from,(uint8_t)to,0}; m.toUCI();
-                    if (isLegalAfterMove(m)) moves.push_back(m);
+                    if (legal(m)) moves.push_back(m);
                 }
             }
             else if (pt == 3 || pt == 4 || pt == 5) { // Bishop, Rook, Queen
@@ -285,7 +304,7 @@ struct Board {
                             int to = cr * 8 + cf;
                             if (isColor(sq[to], us)) break;
                             Move m{(uint8_t)from,(uint8_t)to,0}; m.toUCI();
-                            if (isLegalAfterMove(m)) moves.push_back(m);
+                            if (legal(m)) moves.push_back(m);
                             if (sq[to] != EMPTY) break;
                             cr += dirs[d][0]; cf += dirs[d][1];
                         }
@@ -302,7 +321,7 @@ struct Board {
                     int to = tr * 8 + tf;
                     if (isColor(sq[to], us)) continue;
                     Move m{(uint8_t)from,(uint8_t)to,0}; m.toUCI();
-                    if (isLegalAfterMove(m)) moves.push_back(m);
+                    if (legal(m)) moves.push_back(m);
                 }
                 // Castling
                 if (us && from == 4) {

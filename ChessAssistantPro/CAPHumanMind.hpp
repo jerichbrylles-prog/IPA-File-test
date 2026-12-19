@@ -188,7 +188,7 @@ struct Vision {
     int see=0,risk=0;
     bool mate=false,trap=false,stale=false,mated=false;
 };
-inline Vision scan(const Board& b,Move m,int elo,int rejectAt=30001) {
+inline Vision scan(const Board& b,Move m,int elo,int rejectAt=30001,bool counterplay=false) {
     Vision v;
     auto c=b.makeMove(m);
     LocalMoves replies;
@@ -200,6 +200,26 @@ inline Vision scan(const Board& b,Move m,int elo,int rejectAt=30001) {
     }
     const int won=gain(b,m);
     v.see=won-exchange(c,m.to);
+    // A recapture can expose a different piece. Credit only a legal,
+    // exchange-safe countercapture, independently for every damaging reply.
+    auto loss=[&](const Board& d,Move r) {
+        int debt=gain(c,r)-won-exchange(d,r.to);
+        if(counterplay && debt>=150 && !d.inCheck()) {
+            LocalMoves answers;
+            d.generateInto(answers);
+            for(auto a:answers) {
+                if(a.to==r.to || gain(d,a)<gain(c,r)-won) continue;
+                if(gain(d,a)-exchange(d.makeMove(a),a.to)>=gain(c,r)-won) return 0;
+            }
+        }
+        return debt;
+    };
+    if(counterplay && v.see<=-150) {
+        int worst=0;
+        for(auto r:replies) if(r.to==m.to)
+            worst=std::max(worst,loss(c.makeMove(r),r));
+        v.see=-worst;
+    }
     v.risk=std::max(0,-v.see);
     int count=0;
     std::array<int,16> pieces{};
@@ -217,9 +237,9 @@ inline Vision scan(const Board& b,Move m,int elo,int rejectAt=30001) {
             if(next.n) allDraw=false;
         } else allDraw=false;
         if(gain(c,r)>won && (gain(c,r)>=300 || r.promo))
-            v.risk=std::max(v.risk,gain(c,r)-won-exchange(d,r.to));
+            v.risk=std::max(v.risk,loss(d,r));
         if(elo<1400 || won>=300 || pieceType(c.sq[r.from])==6) continue;
-        if(d.isAttacked(r.to,b.whiteToMove) && !d.isAttacked(r.to,c.whiteToMove)) continue;
+
         // Test the moving piece directly. Avoid two full attack counts per target.
         const int kind=pieceType(d.sq[r.to]);
         int targets=0;
@@ -241,6 +261,7 @@ inline Vision scan(const Board& b,Move m,int elo,int rejectAt=30001) {
             if(cp(d.sq[i])>cp(d.sq[r.to]) || !d.isAttacked(i,b.whiteToMove)) squares[targets++]=i;
         }
         if(targets>=2) {
+            if(d.isAttacked(r.to,b.whiteToMove) && !d.isAttacked(r.to,c.whiteToMove)) continue;
             // A fork is harmless if a legal recapture, interposition or
             // countercheck saves both targets without losing material.
             LocalMoves answers;

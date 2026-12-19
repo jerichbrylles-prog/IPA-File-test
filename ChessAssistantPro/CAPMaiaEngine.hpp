@@ -548,8 +548,8 @@ class MaiaEngine {
         unsigned nodes=0;
         bool net(const Board& child,int remaining) {
             if(stop() || ++nodes>500 || !child.inCheck()) return false;
-            const auto replies=child.generateLegalMoves();
-            if(replies.empty()) return true;
+            LocalMoves replies;child.generateInto(replies);
+            if(!replies.n) return true;
             if(remaining<2 || child.halfmove>=100 || child.insufficientMaterial() ||
                engine.occurrences(child.repetitionHash())>=2) return false;
             for(auto r:replies) {
@@ -557,7 +557,8 @@ class MaiaEngine {
                 const auto next=child.makeMove(r);
                 if(next.halfmove>=100 || engine.occurrences(next.repetitionHash())>=2) return false;
                 bool found=false;
-                for(auto m:next.generateLegalMoves()) {
+                LocalMoves continuations;next.generateInto(continuations);
+                for(auto m:continuations) {
                     if(stop() || nodes>500) return false;
                     const Board c=next.makeMove(m);
                     if(c.inCheck() && net(c,remaining-1)) {found=true;break;}
@@ -783,7 +784,8 @@ class MaiaEngine {
             int count=0;
             for(auto& c:out.lines) {
                 const auto child=b.makeMove(c.move);
-                if(!x.book) c.vision=scan(b,c.move,self);
+                if(!x.book) c.vision=scan(b,c.move,self,30001,x.rootOnly && c.prior>=.12 &&
+                    Board::moveToIndex(c.move)==Board::moveToIndex(raw.front().move));
                 if(c.vision.mate) {c.forcedWin=true;c.one=1;c.mateDistance=1;}
                 if(c.vision.mated) c.forcedLoss=true;
                 const int deficit=(b.blackMaterial()-b.whiteMaterial())*(b.whiteToMove?1:-1);
@@ -870,6 +872,11 @@ class MaiaEngine {
             if(!x.emergency && !x.book && !win && !save && highest>=0 && second>=0 &&
                highest-second>.009 && !x.canMiss(out.expected,side.misses))
                 for(auto& c:out.lines) if(c.safe && c.score()!=highest) c.safe=false;
+            // Prefer a sound alternative to an uncompensated minor-piece loss
+            // even where beginner calibration would allow it.
+            if(self<1400 && !win && !save && !x.book && std::any_of(out.lines.begin(),out.lines.end(),
+                [](const Candidate& c){return c.safe && c.vision.risk<150;}))
+                for(auto& c:out.lines) if(c.vision.risk>=150) c.safe=false;
             std::vector<RankedMove> pool;
             const auto& last=engine.sides[!b.whiteToMove].last;
             double maxVoc=-1,totalEffort=0;
@@ -1135,7 +1142,7 @@ class MaiaEngine {
                 // E018 Positive exponent preserves ordering before style changes.
                 const double gamma=.98+.04*scale;
                 // E002 c.bonus aggregates prospect, spatial, effort, persona and opponent terms.
-                const double utilityLogit=z0+.75*c.bonus+.10*c.nudges[37]-.06*c.anomaly+
+                const double utilityLogit=z0+(.75+.04*clip(1-4*confidence))*c.bonus+.10*c.nudges[37]-.06*c.anomaly+
                     policy::anchor(r.probability)-z0;
                 r.logit=gamma*z0+policy::envelope(utilityLogit-z0,.85-.25*scale)
                     -policy::lossPenalty(c.loss,x.delta,x.lambda);
@@ -1446,9 +1453,12 @@ class MaiaEngine {
                     const auto child=b.makeMove(m.move);
                     // A checking move can fall just outside the short list. Verify a
                     // one-reply mate before spending effort on longer lines.
-                    const bool mate=child.inCheck() && child.generateLegalMoves().empty();
-                    if(!mate && self>=1400 && m.probability>=.012 && child.inCheck() &&
-                       child.generateLegalMoves().size()==1 && net(child,2)) {
+                    const bool checking=child.inCheck();
+                    LocalMoves evasions;
+                    if(checking) child.generateInto(evasions);
+                    const bool mate=checking && !evasions.n;
+                    if(!mate && self>=1400 && m.probability>=.012 && checking &&
+                       evasions.n==1 && net(child,2)) {
                         Candidate forced;
                         forced.move=m.move;
                         forced.prior=m.probability;
