@@ -1,6 +1,6 @@
 Package: com.jerich.chessassistantpro
 Name: Chess Assistant Pro
-Version: 4.0.0~rc1
+Version: 4.0.0
 Architecture: iphoneos-arm64
 Description: Lightweight Pure-Maia chess analysis with ECO structural guidance
  Uses the host Maia model for rating-aware move selection, practical

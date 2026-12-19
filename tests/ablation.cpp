@@ -23,7 +23,9 @@ int replay(const char* before, const char* previous, const char* fen, int elo, I
         auto& p=settings.initial;
         p.tilt=p.fatigue=p.anxiety=p.distraction=p.revenge=.9;
     }
-    MaiaEngine engine(settings);
+    if(mode>=11) settings.suppress=mode;
+    Clock::time_point clock{};
+    MaiaEngine engine(settings,[&clock] {return clock;});
     Board b;
     if(!Board::tryFromFEN(fen,b)) return 0;
     const EvalFn eval=[&](const Tokens& t,int a,int o) {
@@ -34,9 +36,11 @@ int replay(const char* before, const char* previous, const char* fen, int elo, I
     for(const char* f:{before,previous}) if(f) {
         Board observed;
         if(!Board::tryFromFEN(f,observed)) return 0;
+        clock+=std::chrono::seconds(5);
         const auto step=engine.analyze(observed,elo,elo,eval);
         if(!step.output || step.failed || step.expired) return 0;
     }
+    clock+=std::chrono::seconds(5);
     auto r=engine.analyze(b,elo,elo,eval);
     if(!r.output || r.failed || r.expired || r.output->ranked.empty()) return 0;
     const auto& out=*r.output;
@@ -61,7 +65,12 @@ int replay(const char* before, const char* previous, const char* fen, int elo, I
             c.prior,first.probability,h,x.divergence,r.calls[3]?3:r.calls[2]?2:r.calls[1]?1:0,
             x.state(),c.forcedWin?"+MATE":c.rescue?"+SAVE":"",c.brilliant?"+BRILL!":"",c.trick?"+TRICK":"",c.miss?"+MISS":"",
             r.calls[0],r.calls[1],r.calls[2],r.calls[3],x.temperature,c.loss,maximum,x.book,x.kl,x.klLimit,int(x.forced),int(x.emergency),c.vision.risk,int(c.safe),x.flagged,x.anomaly,x.js);
-        return n>0 && n<capacity;
+        if(n<=0 || n>=capacity) return 0;
+        double digest=0;
+        for(const auto& m:out.ranked) digest+=(1+Board::moveToIndex(m.move))*m.probability;
+        const int extra=std::snprintf(text+n,size_t(capacity-n),",%.9f,%.9f,%.9f,%.9f,%.17g",
+                                     x.w1,x.ks,x.hri,x.srs,digest);
+        return extra>0 && extra<capacity-n;
     }
     return 0;
 }

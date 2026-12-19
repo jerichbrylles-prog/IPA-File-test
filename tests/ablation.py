@@ -140,7 +140,7 @@ def run(lib, baseline, output, cache=None):
     with open(output, "w", newline="", encoding="utf8") as f:
         w = csv.writer(f)
         w.writerow(("position,side,elo,raw,rawE,rawH,rank,rawP,pick,eco,E,EV,blendP,pickP,H,TV,"
-                    "depth,tags,calls,T,loss,maxBonus,family,KL,limit,forced,emergency,risk,safe,flag,anomaly,JS,verdict,FEN,old,rawEV,oldEV,newEV,tilt,fatigue,flow,tiltEV,fatigueEV,flowEV,stressRisk,v21,v21EV,anxietyEV,distractionEV,revengeEV,combinedEV,stressFlags,v30,v30EV,boredomEV,maxStressEV,maxStressMove").split(","))
+                    "depth,tags,calls,T,loss,maxBonus,family,KL,limit,forced,emergency,risk,safe,flag,anomaly,JS,verdict,FEN,old,rawEV,oldEV,newEV,tilt,fatigue,flow,tiltEV,fatigueEV,flowEV,stressRisk,v21,v21EV,anxietyEV,distractionEV,revengeEV,combinedEV,stressFlags,v30,v30EV,boredomEV,maxStressEV,maxStressMove,W1,KS,HRI,SRS,projection,d11,d12,d13,d14,d15").split(","))
         for name, b in boards:
             memory.clear()
             t = np.zeros((1, 64, 96), dtype=np.float32)
@@ -187,8 +187,12 @@ def run(lib, baseline, output, cache=None):
                 old = play(baseline)[0]
                 v21 = play(prior,0)[0]
                 v30 = play(v30lib,0)[0]
-                fields = play(lib,0)
-                stress = [play(lib,k) for k in range(1,10)] if elo>=1400 else [fields]*9
+                def live(mode):
+                    data=play(lib,mode)
+                    return data[:-5], data[-5:]
+                fields, metrics = live(0)
+                domains=[abs(float(metrics[-1])-float(live(k)[1][-1])) for k in range(11,16)]
+                stress = [live(k)[0] for k in range(1,10)] if elo>=1400 else [fields]*9
                 m = b.parse_uci(fields[0])
                 i = legal.index(m)
                 child = b.copy()
@@ -209,7 +213,7 @@ def run(lib, baseline, output, cache=None):
                        *(x[0] for x in stress[:3]),*(value(x[0]) for x in stress[:3]),
                        max(int(x[-5]) for x in stress),v21,value(v21),
                        *(value(x[0]) for x in stress[3:7]),sum(int(x[-3]) for x in stress),
-                       v30,value(v30),value(stress[7][0]),value(stress[8][0]),stress[8][0]]
+                       v30,value(v30),value(stress[7][0]),value(stress[8][0]),stress[8][0],*metrics,*domains]
                 w.writerow(row)
                 f.flush()
                 print(*row[:-1], flush=True)

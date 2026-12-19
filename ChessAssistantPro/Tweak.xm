@@ -298,6 +298,7 @@ struct CAPStream {
         cap::Settings cfg;
         cfg.budget=std::chrono::milliseconds(85);
         cfg.latency=&latency;
+        cfg.localHour=double([NSCalendar.currentCalendar component:NSCalendarUnitHour fromDate:NSDate.date]);
         arc4random_buf(&cfg.seed, sizeof(cfg.seed));
         engine = cap::MaiaEngine(cfg);
         NSDictionary *d = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"CAP.Session.v1"];
@@ -348,7 +349,7 @@ static void CAPReport(const cap::Result& r, const char *source, const char *obse
     if (r.hit || !r.output) return;
     const auto& out = *r.output;
     if (out.ranked.empty()) {
-        CAPUILog([NSString stringWithFormat:@"[MAIA-50L] terminal=%d last=%s", int(out.terminal), observed]);
+        CAPUILog([NSString stringWithFormat:@"[MAIA-300E] terminal=%d last=%s", int(out.terminal), observed]);
         return;
     }
     const auto& x = out.mind;
@@ -359,9 +360,9 @@ static void CAPReport(const cap::Result& r, const char *source, const char *obse
         if (cap::Board::moveToIndex(c.move) != cap::Board::moveToIndex(pick.move)) continue;
         const double ms = std::chrono::duration<double,std::milli>(cap::Clock::now()-start).count();
         CAPUILog([NSString stringWithFormat:
-            @"[MAIA-50L] E=%d/%d cu=%s call=%.2f op=%d psi=%.2f/%.2f/%.2f/%.2f/%.2f/%.2f kl=%.3f js=%.3f emergency=%d V=%.3f H=%.2f T=%.2f st=%s ph=%s sty=%s goal=%d anomaly=%.3f flags=%d opp=%s eco=%s/%s "
+            @"[MAIA-300E] E=%d/%d cu=%s call=%.2f op=%d psi=%.2f/%.2f/%.2f/%.2f/%.2f/%.2f kl=%.3f js=%.3f w1=%.3f ks=%.3f out=%.3f hri=%.2f srs=%.2f emergency=%d V=%.3f H=%.2f T=%.2f st=%s ph=%s sty=%s goal=%d anomaly=%.3f flags=%d opp=%s eco=%s/%s "
              "p=%d/%d/%d/%d raw=%s -> pick=%s(dEV=%.3f%s%s%s%s) tot=%.2fms%s TV=%.3f last=%s fen=%s",
-            x.elo,x.effective,units,callMs,x.book,x.psi.confidence,x.psi.tilt,x.psi.flow,x.psi.fatigue,x.psi.distraction,x.psi.anxiety,x.kl,x.js,int(x.emergency),out.expected,x.entropy,x.temperature,x.state(),x.phase(),
+            x.elo,x.effective,units,callMs,x.book,x.psi.confidence,x.psi.tilt,x.psi.flow,x.psi.fatigue,x.psi.distraction,x.psi.anxiety,x.kl,x.js,x.w1,x.ks,x.anomaly,x.hri,x.srs,int(x.emergency),out.expected,x.entropy,x.temperature,x.state(),x.phase(),
             styles[x.persona.id],int(x.persona.goal),x.anomaly,x.flagged,profiles[int(x.opponent)],x.map.band,x.map.name(),
             r.calls[0],r.calls[1],r.calls[2],r.calls[3],out.raw.uci,pick.move.uci,c.loss,
             c.brilliant?" BRILL!":"",c.trick?" TRICK":"",c.miss?" MISS":"",c.forcedWin?" MATE":"",

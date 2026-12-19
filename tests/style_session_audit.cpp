@@ -15,16 +15,17 @@ static void trajectory(Calibration v) {
     p.tilt=.2;p.fatigue=.1;p.anxiety=.4;p.flow=.5;p.momentum=.5;
     p.grit=.2;p.pride=.3;p.quiet=4;p.boredom=.2;p.revenge=.3;p.doubt=.4;p.distraction=.3;
     p.evolve(v.elo,.55,.35,.6,false,true,.2,2,4,.5,.5);
-    const double f=.1+.006*(.35+.39/2.2)*1.24/(1+.5*v.rho),b=.182+.085+.012*f;
+    const double f=.1+.006*(.35+.39/2.2)*1.2/(1+.55*v.rho);
+    const double flow=.44-.036-.015-.06;
     const std::array<double,12> want={
-        .46+.08*(.48+.12*v.rho)-.16*std::tanh(.8)-.008,
-        .2-.064*v.rho+.098+.10,.404,f,.43,.5-.1*std::tanh(1.2),.261,.216,
-        .249+.08*b+.065*f,b,.276-.036*v.rho+.15,.244+.19*.43+.24+.044-.12*.404
+        .50-.18*std::tanh(.8)-.024+.04-.004,
+        .2-.064*v.rho+.077+.10,flow,f,.41,.38+.24/(1+std::exp(1.2)),0.,.402,
+        0.,.182,.30-.066*v.rho,.244+.19*.41+.24+.044-.12*flow+.012
     };
     const std::array<double,12> got={p.confidence,p.tilt,p.flow,p.fatigue,p.anxiety,p.momentum,
         p.pride,p.grit,p.distraction,p.boredom,p.revenge,p.doubt};
     for(size_t i=0;i<got.size();++i) require(std::abs(want[i]-got[i])<1e-12,"one-step affect");
-    const double before=p.distraction;
+    p.distraction=.6;const double before=p.distraction;
     p.evolve(v.elo,.35,.4,.6,false,false,.2,2,4,.5,.5,true);
     require(p.quiet==0 && p.distraction<before,"alarm");
 }

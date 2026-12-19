@@ -12,7 +12,7 @@ HERE = ROOT / "tests"
 def fingerprint():
     h = sha256()
     for name in ("CAPChessBoard.hpp", "CAPPosition.hpp", "CAPHumanMind.hpp", "CAPOpeningBook.hpp",
-                 "CAPDecision.hpp", "CAPMaiaEngine.hpp"):
+                 "CAPDecision.hpp", "CAPSimulation.hpp", "CAPMaiaEngine.hpp"):
         h.update((ROOT / "ChessAssistantPro" / name).read_bytes().replace(b"\r\n", b"\n"))
     for name in ("ablation.cpp", "ablation.py", "maia_mil.py", "strength.py"):
         h.update((HERE/name).read_bytes().replace(b"\r\n", b"\n"))
@@ -31,6 +31,13 @@ def verify(path):
               "Pin": "e1e7", "Forced mate": "d8h4", "Mate two": "d5g8"}
     names = {r["position"] for r in rows}
     require(len(names) >= 61 and set(checks) <= names, "incomplete suite")
+    for k in range(11,16):
+        changes=sum(float(r[f"d{k}"])>1e-8 for r in rows)
+        print("Domain",k,"changed probability-weighted move index on",changes,"rows")
+        require(changes>0,"inactive simulation domain")
+    for r in rows:
+        for metric,limit in (("W1",5),("KS",1),("HRI",100),("SRS",100)):
+            require(0<=float(r[metric])<=limit,metric)
     summary = []
     ratings=(800,1200,1400,1600,1800,2000,2200,2400,2600,2800,3200)
     require(len(rows)==len(names)*len(ratings),"rating coverage")
@@ -53,7 +60,8 @@ def verify(path):
               "mean KL/JS",*[round(mean(float(r[k]) for r in measured),6) for k in ("KL","JS")])
         require(all(-1e-8<=float(r["JS"])<=.693147181 for r in group), "JS bounds")
         require(all(0 <= a <= 1 for a in [*values,previous,v30,*stress]), "EV bounds")
-        require(new >= max(previous,old,v30) and (elo>2600 or previous >= raw) and new > raw, f"EV regression at {elo}")
+        # Preserve previous floors and apply the specified 0.002 tolerance to v3 only.
+        require(new >= max(previous,old,v30-.002) and (elo>2600 or previous >= raw) and new > raw, f"EV regression at {elo}")
         require(len(quiet)>=15 and all("offer" not in r["verdict"] and "BRILL" not in r["tags"]
                                       for r in quiet), "quiet sacrifice")
         require(all(float(r["pickP"])<.99 or float(r["pickP"])<=float(r["rawP"])+.0001

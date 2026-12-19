@@ -37,5 +37,23 @@ int main() {
     for(int j=0;j<80;++j) if(!effect[j]) {
         std::cerr<<"No downstream effect from E"<<201+j<<"\n";return 1;
     }
-    std::cout<<"Offline E201-E280, 512 fixtures, 40960 bounds and interventions passed\n";
+    Window history;
+    std::array<bool,20> changed{};
+    constexpr double caps[]={25,25,1,600,360000,1,1,600,600,1,5,1,.694,1,1,100,1,1,1,100};
+    for(int step=0;step<512;++step) {
+        Sample x;
+        x.rank=step%6;x.style=step%12;x.loss=.3*u();x.complexity=u();x.force=u();
+        x.target={.55,.2,.1,.08,.05,.02};
+        const double skill=u();
+        const auto base=history.assess(x,skill);
+        for(int j=0;j<20;++j) {
+            if(!std::isfinite(base[j]) || base[j]>caps[j]+1e-10 ||
+               base[j]<-1e-10-((j==0||j==2||j==5)?caps[j]:0)) throw std::runtime_error("window bounds");
+            const auto alt=history.assess(x,skill,j+281);
+            changed[j]|=std::abs(alt.back()-base.back())>1e-12;
+        }
+        history.push(x);
+    }
+    for(bool hit:changed) if(!hit) throw std::runtime_error("no SRS effect");
+    std::cout<<"E201-E300, 512 fixtures, 51200 bounds and interventions passed\n";
 }

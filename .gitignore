@@ -22,3 +22,8 @@ ChessAssistantPro/bullet_db.sqlite.gz
 ChessAssistantPro/bliz_style.json
 ChessAssistantPro/bliz_style.json.gz
 *.onnx
+
+# Local-only full-game practice audit
+/tests/real_human_150g_full_audit.py
+/tests/human_audit_local/
+/tests/real_human_elo_sample.pgn

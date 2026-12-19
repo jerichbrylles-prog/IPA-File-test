@@ -26,7 +26,7 @@ test:
 	  $(BUILD)/$$name; \
 	done
 
-$(DYLIB): Tweak.xm CAPForeground.hpp CAPChessBoard.hpp CAPMaiaEngine.hpp CAPPosition.hpp CAPHumanMind.hpp CAPDecision.hpp CAPOpeningBook.hpp substrate.tbd Makefile
+$(DYLIB): Tweak.xm CAPForeground.hpp CAPChessBoard.hpp CAPMaiaEngine.hpp CAPPosition.hpp CAPHumanMind.hpp CAPDecision.hpp CAPSimulation.hpp CAPOpeningBook.hpp substrate.tbd Makefile
 	@mkdir -p $(BUILD)
 ifeq ($(shell uname -s),Linux)
 	$(BIN)/clang++ --target=$(ARCHS)-apple-ios17.0 -isysroot "$(SDK)" -nostdinc++ \
