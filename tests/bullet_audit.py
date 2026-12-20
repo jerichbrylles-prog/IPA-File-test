@@ -49,24 +49,8 @@ for i,v in enumerate(a):
  else:fallback.append(v)
 print('1000 hashes matched EP',sum(x[0].has_pseudo_legal_en_passant() for x in a),'white',sum(x[0].turn for x in a),'rights',sum(bool(x[0].castling_rights) for x in a),'RSS',psutil.Process().memory_info().peak_wset,flush=True)
 print(hits,'fallback',len(fallback),flush=True)
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
-from bullet_train import torch,model,features
-torch.set_num_threads(1)
-net=model();net.load_state_dict(torch.load(d/'policy.pt',weights_only=True));net.eval()
-with torch.no_grad():
- net(torch.zeros(1,897))
- for v in fallback:
-  b,prev,cap,t,e=v
-  row=np.zeros((1,68),np.uint8);flip=0 if b.turn else 56
-  for sq,p in b.piece_map().items():row[0,sq^flip]=p.piece_type+6*(p.color!=b.turn)
-  row[0,64:67]=[move(prev).from_square^flip,move(prev).to_square^flip,t]
-  start=time.perf_counter()
-  y=net(features(row))
-  elapsed=(time.perf_counter()-start)*1000
-  assert run(*v,y.data_ptr())==5
-  hits[5]+=1;slow.append(ms.value+elapsed)
+assert not fallback, "Database-only selection must return a legal move without inference"
 print(hits,bygroup)
-for t in (timings,slow):
- if t:print(len(t),np.mean(t),np.percentile(t,99),max(t))
+print(len(timings),np.mean(timings),np.percentile(timings,99),max(timings))
 assert sum(hits.values())==500
 db.close()

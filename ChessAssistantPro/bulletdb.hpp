@@ -54,6 +54,9 @@ inline uint64_t exact(const Board &b, const uint64_t *z) {
 struct Last {
   Move move{};
   bool capture = false, known = false;
+  int previousPiece = 0;
+  int profile = -1;
+  std::span<const uint64_t> history{};
 };
 inline uint64_t patch(const Board &b, Last l, int center, int r, int role) {
   uint64_t h = 1 + pieceType(b.sq[l.move.to]) + 8 * l.capture +

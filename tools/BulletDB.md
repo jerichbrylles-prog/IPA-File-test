@@ -1,57 +1,67 @@
 # BulletDB practice build
 
-Install the tweak and place both external resources in the app resource directory
-or in Library/Application Support/ChessAssistantPro under the device root or
-/var/jb. Keep the mlpackage directory intact. The code-only Debian package
-intentionally does not stage these files. A compiled bullet_l5.mlmodelc alongside
-the database takes precedence over the mlpackage.
+Install bullet_db.bin in the app resource directory or Library/Application
+Support/ChessAssistantPro under the device root or /var/jb. The code-only
+Debian package does not stage this resource. L5 is compiled into the selector.
+No separate BulletDB neural model is required.
 
 ## Rebuild
 
-From an x64 Visual Studio developer shell, with Python 3.11, python-chess,
-NumPy, PyTorch, psutil and coremltools 9 installed, use a dedicated output folder
-outside git with several GB free for temporary sort partitions.
+Use Python 3.11, python-chess, NumPy, psutil and an x64 Visual Studio developer
+shell. Run the following from the project root. Copy the generated
+BulletProfiles.inc to ChessAssistantPro before compiling the selector.
 
     python tools/build_bullet_db.py ../Bullet2500/Bullet20.zip ../BulletBuild
     cl /nologo /std:c++20 /EHsc /O2 /W4 /WX /LD /TP ChessAssistantPro/bulletdb.mm tests/bullet_audit.cpp /Fo../BulletBuild/ /Fe:../BulletBuild/audit.dll
     python tests/bullet_audit.py ../BulletBuild
-    python tests/bullet_export.py ../BulletBuild
-    cl /nologo /std:c++20 /EHsc /O2 /W4 /WX tests/bullet_memory.cpp /Fo../BulletBuild/ /Fe:../BulletBuild/memory.exe psapi.lib
 
-Run memory.exe from the build directory. The Python audit generates cases.txt.
-The Windows export uses the coremltools ML Program graph and writes the external
-weight records and manifest in Python. Validate with Apple's runtime before release.
+## Selection
 
-## Scope
+All legal moves get a cohort blend of empirical piece/destination
+and piece/capture/check frequencies in three phases. Twenty separate rows per
+phase come from the named players in moves.dat, including legal records with
+missing Elo. Openings cover the first 16 plies, endgames at most 12 pieces.
+L1 exact, L2 patch, L3 skeleton and L4 endgame heat add weighted evidence.
+Reported level is the largest weighted contribution among those four tables.
+L5 means only player frequencies support the choice. Lower levels are no
+longer skipped on local matches. A frequency prior can generalize to moves
+absent from the historical position. This does not reconstruct individual
+identities or guarantee a human played a given move.
 
-The ZIP has no explicit rated flag. Ingestion uses standard-start games with
-valid per-side Elo and recorded post-move clocks. Handicap/setup and invalid
-records are counted separately in stats.json. Each selected player has inverse
-ply-volume weight. Other participants have unit weight. L1 through L3 use
-minimum aggregate support per key and retain the highest weighted keys within
-the size budget. Bit masks record joint Elo and clock contexts.
-L4 uses destination squares, king distances and nearest friendly passed pawn
-file delta. The material bucket counts pieces without centipawn values.
+All candidates undergo mate checks, an immediate capture and recapture screen,
+and draw checks. Endgame bonuses favor advancing passed pawns, coordinating
+kings and restricting a lone king. These hand-written rules supplement the
+database and do not solve all tactics or endings. The live route tracks up to 128 observed positions and penalizes repeats
+when material is level or better. An unrecognized transition resets history.
+The route selects one stable player profile per observed sequence, mixing
+it equally with the cohort and weighting transitions between successive own
+piece types. Standalone calls without history use cohort weights.
+Mate in two is tested against every reply. Mate in three searches checking
+lines under a shared budget, without claiming exhaustive detection.
+Checking knight and pawn forks are checked for a surviving capture of a
+major piece. No draw history can be inferred from a single FEN. The 500-case smoke test uses training positions.
 
-The audit uses in-corpus positions, so it measures retrieval and legality only.
-The safety veto screens exposed destinations and immediate mate replies.
-L5 uses the highest model logit if every legal option fails the veto.
-Core ML and Objective-C provider creation can allocate. The C++ lookup uses
-fixed storage. Windows memory checks measure a separate native process.
-The 500-position audit uses PyTorch for L5.
+## Native route for the verified host
 
-## Integration boundary
+Build the normal standalone tweak or use make main-image. Never load both builds.
+The main-image build links the selector and the router into Chess.dylib. It reexports
+the original, byte-identical library via @loader_path/ChessHost.dylib. Keep that
+file next to the new entry library. The existing substrate framework, original
+app assets and external database are still required. A device build must
+sign all nested code consistently.
 
-The host Maia switch handler selects the existing prediction transport and
-invalidates its cached FEN. BulletDB bypasses the original model prediction at
-the verified host call site. The UI hides the native switch state while this
-transport is being used for BulletDB. There is no database WDL estimator, so
-the returned value logits are neutral. Last move is inferred where consecutive
-captured FENs permit it. The verified hook supplies no live chess clock, so
-runtime uses unknown-clock mode. Explicit callers can pass a clock, UCI and
-capture metadata to Table::fromFEN.
+With BulletDB enabled the FEN entry at 0x5bd24 is handled before the host
+can enter its normal engine dispatcher. The database worker posts one legal UCI
+to the native result formatter at 0x5d7e0. Neutral score and an empty secondary
+line list avoid inventing an evaluation or an additional variation. The draw block
+at 0x5ea70 accepts only the tagged primary move for the active request. The native
+clear routine is at 0x53454. The last observed FEN is reused on toggle changes.
+The two native Go entry points reject new searches during database mode. Pending
+native work can finish but stale search callbacks receive an empty result.
+Clock information is absent at this entry, so unknown-clock mode applies.
 
-Generation checks cover the tweak's prediction return and ponder callbacks.
-The tweak does not own the native Stockfish callbacks or the arrow renderer.
-Verify native cancellation, immediate redraw, rapid toggle changes, prediction
-errors, memory warnings and hardware execution on iOS before deployment.
+The matching host UUID, instruction checks, substrate native hooks, UIKit settings
+layout, host drawing block layout and active board view are required. Verify on
+an iPhone before relying on these paths. Test rapid mode changes during analysis,
+a flipped board, a promotion, a terminal position, a background transition and
+missing resources. A submitted log line records a handoff, not visible pixels.

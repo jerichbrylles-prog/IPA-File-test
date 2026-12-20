@@ -12,12 +12,12 @@ extern "C" void MSHookMessageEx(Class, SEL, IMP, IMP *);
 #include "CAPMaiaEngine.hpp"
 #include "CAPForeground.hpp"
 
-// Only the two direct calls in the verified ARM64 image participate.
+// All host entry points are specific to the verified 4.10.22 image.
 // All other Objective-C messages keep their original behavior.
 static uintptr_t capImage;
 static constexpr uintptr_t capTextSize = 0x78000;
 static_assert(std::atomic<bool>::is_always_lock_free);
-#include "bulletdb.hpp"
+#include "CAPArrowRoute.hpp"
 using bullet::EngineMode;
 static std::atomic<int> gEngineMode{0};
 static EngineMode mode(){return EngineMode(gEngineMode.load());}
@@ -38,7 +38,7 @@ static uintptr_t CAPVerifiedImage() {
     };
     for (uint32_t i = 0; i < _dyld_image_count(); ++i) {
         const char *path = _dyld_get_image_name(i);
-        if (!path || !strrchr(path, '/') || strcmp(strrchr(path, '/'), "/Chess.dylib")) continue;
+        if (!path || !strrchr(path, '/') || (strcmp(strrchr(path, '/'), "/Chess.dylib") && strcmp(strrchr(path, '/'), "/ChessHost.dylib"))) continue;
         const auto *h = reinterpret_cast<const mach_header_64 *>(_dyld_get_image_header(i));
         if (!h || h->magic != MH_MAGIC_64 || h->cputype != CPU_TYPE_ARM64) continue;
         const auto *p = reinterpret_cast<const uint8_t *>(h + 1);
@@ -86,7 +86,7 @@ template<int Slot> struct CAPStringHook {
         const auto forward = reinterpret_cast<const char *(*)(id, SEL)>(original);
         const uintptr_t offset = caller - capImage;
         if (offset >= capTextSize || offset != 0x5d368 ||
-            mode()==EngineMode::Stockfish || capInMaiaHook)
+            mode()!=EngineMode::Maia || capInMaiaHook)
             return forward(object, sel);
         const auto bytes = forward(object, sel);
         capPending = {};
@@ -555,43 +555,49 @@ static Provider CAPAnalyze(MLModel *model, SEL selector, Provider input,
 }
 
 static std::mutex capRouteGate;
-static Provider CAPBullet(MLModel* model,Provider features,const CAPSnapshot& snap,uint64_t gen){
+static bullet::Choice CAPBullet(const cap::Board& b,int elo,uint64_t gen){
     std::lock_guard<std::mutex> lock(capRouteGate);
-    if(gen!=gSearchGen.load()||mode()!=EngineMode::BulletDB||snap.generation!=gen||!snap.fen[0])return nil;
-    cap::Board b=cap::Board::fromFEN(snap.fen);
-    if(!b.validPosition())return nil;
+    if(gen!=gSearchGen.load() || mode()!=EngineMode::BulletDB || !b.validPosition())return {};
     struct List {
         cap::Move items[256];size_t n=0;
         void push_back(cap::Move m){if(n<256)items[n++]=m;}
         cap::Move* begin(){return items;}cap::Move* end(){return items+n;}
     } legal;
     b.generateInto(legal);
-    if(!legal.n)return nil;
+    if(!legal.n)return {};
     static cap::Board previous{};
     static bullet::Last last{};
     static uint64_t epoch=0;
-    if(epoch!=gen)last={};
+    static std::array<uint64_t,128> history{};
+    static size_t used=0;
+    static int profile=-1;
+    if(epoch!=gen){last={};used=0;}
     else if(previous.hash()!=b.hash()){
+        const int prior=last.known?pieceType(previous.sq[last.move.to]):0;
         last={};
         List replies;previous.generateInto(replies);
         for(auto m:replies)if(previous.makeMove(m).hash()==b.hash()){
             last={m,previous.sq[m.to]!=cap::EMPTY||
                 (cap::pieceType(previous.sq[m.from])==1&&m.to==previous.epSquare),true};
+            last.previousPiece=prior;
             break;
         }
     }
+    if(epoch!=gen || previous.hash()!=b.hash()){
+        if(!last.known){used=0;profile=static_cast<int>(arc4random_uniform(20));}
+        if(!b.halfmove)used=0;
+        if(used==history.size()){
+            std::move(history.begin()+1,history.end(),history.begin());
+            --used;
+        }
+        history[used++]=b.repetitionHash();
+        last.history={history.data(),used};
+        last.profile=profile;
+    }
     previous=b;epoch=gen;
-    MLMultiArray* rating=CAPArray(features,@"self_elo",@[@1],true);
-    // FEN counters are not chess clocks. Marginalize over clock bands if absent.
-    auto c=bullet::select(b,last,-1,rating[0].intValue,{legal.items,legal.n},b.hash());
-    if(!c.level)return nil;
-    cap::Prediction out{};
-    out.moveLogits.fill(-100.f);
-    out.moveLogits[cap::Board::moveToIndex(c.move,b.whiteToMove)]=0;
-    auto desc=model.modelDescription.outputDescriptionsByName;
-    return CAPOutput(out,desc[@"move_logits"].multiArrayConstraint.dataType,
-                     desc[@"value_logits"].multiArrayConstraint.dataType);
+    return bullet::select(b,last,-1,elo,{legal.items,legal.n},b.hash());
 }
+#include "CAPNativeArrows.inc"
 static Provider CAPHookedPrediction(MLModel *model, SEL sel, Provider features, NSError **error) {
     const auto caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     const auto original = reinterpret_cast<Predict>(capPrediction);
@@ -599,7 +605,7 @@ static Provider CAPHookedPrediction(MLModel *model, SEL sel, Provider features, 
     const auto requested=mode();
     if (!cap::routePrediction(caller - capImage, requested!=EngineMode::Stockfish) ||
         capInMaiaHook) return original(model, sel, features, error);
-    if(gSearchGen.load()!=myGen)return nil;
+    if(requested!=EngineMode::Maia||gSearchGen.load()!=myGen)return nil;
     ++capTicket;
     const CAPSnapshot snapshot = capPending;
     capPending = {};
@@ -612,8 +618,7 @@ static Provider CAPHookedPrediction(MLModel *model, SEL sel, Provider features, 
     @autoreleasepool {
         @try {
             try {
-                Provider output = requested==EngineMode::BulletDB ?
-                    CAPBullet(model,features,snapshot,myGen) : CAPAnalyze(model, sel, features, snapshot, fallback);
+                Provider output = CAPAnalyze(model, sel, features, snapshot, fallback);
                 if(myGen!=gSearchGen.load())return nil;
                 if (output) return output;
             } catch (...) {
@@ -727,7 +732,7 @@ static void CAPTransition(EngineMode next){
 static void CAPRefreshToggle(){
     NSUserDefaults* d=NSUserDefaults.standardUserDefaults;
     const bool host=[d boolForKey:@"ChessAssist_UseMaia"];
-    const auto next=!host?EngineMode::Stockfish:[d boolForKey:@"CAPBulletDB"]?EngineMode::BulletDB:EngineMode::Maia;
+    const auto next=bullet::resolve([d boolForKey:@"CAPBulletDB"],host,capNativeReady);
     if(next!=mode())CAPTransition(next);
 }
 static void CAPSwitchMaia(id panel,SEL sel,UISwitch* sw){
@@ -737,6 +742,7 @@ static void CAPSwitchMaia(id panel,SEL sel,UISwitch* sw){
     CAPTransition(sw.on?EngineMode::Maia:EngineMode::Stockfish);
     reinterpret_cast<void(*)(id,SEL,id)>(capMaiaSwitch)(panel,sel,sw);
     CAPRefreshToggle();
+    CAPRefreshBoard();
 }
 static UISwitch* CAPFindMaia(UIView* v,id panel){
     if([v isKindOfClass:UISwitch.class]&&
@@ -746,7 +752,7 @@ static UISwitch* CAPFindMaia(UIView* v,id panel){
     return nil;
 }
 static void CAPAddBullet(id panel){
-    if(!capMaiaSwitch||![panel isKindOfClass:UIView.class])return;
+    if(!capNativeReady||!capMaiaSwitch||![panel isKindOfClass:UIView.class])return;
     UISwitch* maia=CAPFindMaia(panel,panel);
     if(!maia)return;
     UISwitch* old=objc_getAssociatedObject(panel,&capBulletKey);
@@ -773,13 +779,14 @@ static void CAPAddBullet(id panel){
         if(sender.on&&!bullet::openDB()){
             sender.on=NO;CAPUILog(@"Bullet DB missing or invalid");return;
         }
+        if(!native){sender.on=NO;return;}
         native.on=NO;
         [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"CAPBulletDB"];
         CAPTransition(sender.on?EngineMode::BulletDB:EngineMode::Stockfish);
-        // The host's native preference selects its prediction transport.
-        // Its original handler persists the transport and invalidates cached FEN.
-        reinterpret_cast<void(*)(id,SEL,id)>(capMaiaSwitch)(owner,sel_registerName("swMaia:"),sender);
+        // Always send the OFF Maia switch. BulletDB owns the FEN path directly.
+        reinterpret_cast<void(*)(id,SEL,id)>(capMaiaSwitch)(owner,sel_registerName("swMaia:"),native);
         CAPRefreshToggle();
+        CAPRefreshBoard();
     }] forControlEvents:UIControlEventValueChanged];
     UIStackView* line=[[UIStackView alloc] initWithArrangedSubviews:@[label,db]];
     line.spacing=8;line.alignment=UIStackViewAlignmentCenter;
@@ -797,13 +804,14 @@ static void CAPPopulatePanel(id panel, SEL sel) {
 }
 
 // Explicit initialization for every message hook, including the debug UI.
-// No implicit Logos group and no native function patches.
+// Install native routing only on the verified host.
 __attribute__((constructor)) static void CAPStart() {
     @autoreleasepool {
         capImage = CAPVerifiedImage();
         if (!capImage) return;
         capInAppLogEntries = [NSMutableArray new];
         dispatch_async(dispatch_get_main_queue(), ^{ CAPObserveForeground(); });
+        CAPInstallNative();
         CAPRefreshToggle();
         [NSNotificationCenter.defaultCenter addObserverForName:NSUserDefaultsDidChangeNotification
             object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *) { CAPRefreshToggle(); }];

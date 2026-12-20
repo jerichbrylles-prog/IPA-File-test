@@ -39,29 +39,129 @@ struct Moves {
   Move *begin() { return a; }
   Move *end() { return a + n; }
 };
-static bool safe(const Board &b, Move m) {
-  auto child = b.makeMove(m);
-  const bool exposed = child.isAttacked(m.to, child.whiteToMove) &&
-                       !child.isAttacked(m.to, b.whiteToMove);
-  if (exposed &&
-      (!b.sq[m.to] || pieceType(b.sq[m.to]) < pieceType(b.sq[m.from])))
-    return false;
-  Moves replies;
-  child.generateInto(replies);
-  for (auto r : replies) {
-    auto after = child.makeMove(r);
-    if (!after.inCheck())
-      continue;
-    Moves escapes;
-    after.generateInto(escapes);
-    if (!escapes.n)
-      return false;
+#include "BulletProfiles.inc"
+static constexpr int value[] = {0, 1, 3, 3, 5, 9, 0};
+static int victim(const Board &b, Move m) {
+  return m.to == b.epSquare && pieceType(b.sq[m.from]) == 1
+             ? 1 : pieceType(b.sq[m.to]);
+}
+static int gain(const Board &b, Move m) {
+  return value[victim(b,m)] + (m.promo ? value[m.promo]-1 : 0);
+}
+static bool mates(const Board &after) {
+  if (!after.inCheck()) return false;
+  Moves escapes;
+  after.generateInto(escapes);
+  return !escapes.n;
+}
+// Prove a finish against every defense. For three moves, restrict the
+// attacking side to checks and bound the total work per position.
+static bool finish(const Board &child, const Moves &replies, int depth, int &budget) {
+  if (!replies.n || child.halfmove>=100 || child.insufficientMaterial()) return false;
+  for (unsigned i=0;i<replies.n;++i) {
+    auto next=child.makeMove(replies.a[i]);
+    if (next.halfmove>=100) return false;
+    Moves attacks;
+    next.generateInto(attacks);
+    bool won=false;
+    for (auto a:attacks) {
+      if (--budget<0) return false;
+      auto after=next.makeMove(a);
+      if (!after.inCheck()) continue;
+      Moves escapes;
+      after.generateInto(escapes);
+      if (!escapes.n || (depth>2 && finish(after,escapes,depth-1,budget))) {
+        won=true;
+        break;
+      }
+    }
+    if (!won) return false;
   }
   return true;
 }
+// A checking fork counts only if every legal escape leaves a major piece
+// available to the same attacker.
+static int forkValue(const Board &b, Move m) {
+  int type=pieceType(b.sq[m.to]);
+  if ((type!=2 && type!=1) || !b.inCheck()) return 0;
+  Board without=b;
+  without.sq[m.to]=EMPTY;
+  for (int i=0;i<64;++i) {
+    if (!isColor(b.sq[i],b.whiteToMove)) continue;
+    int target=pieceType(b.sq[i]);
+    if (target!=4 && target!=5) continue;
+    if (b.attackCount(i,!b.whiteToMove)<=without.attackCount(i,!b.whiteToMove)) continue;
+    Moves escapes;
+    b.generateInto(escapes);
+    bool forced=escapes.n!=0;
+    for (auto r:escapes) {
+      if (r.to==m.to || r.from==i) {forced=false;break;}
+      auto next=b.makeMove(r);
+      Moves answers;
+      next.generateInto(answers);
+      bool takes=false;
+      for (auto a:answers) if (a.from==m.to && a.to==i) {takes=true;break;}
+      if (!takes) {forced=false;break;}
+    }
+    if (forced) return value[target]-value[type];
+  }
+  return 0;
+}
+// Blend the whole cohort with one stable player and their own move transitions.
+static double prior(int phase, int p, int dest, int target, bool check, const Last &last) {
+  double total = 0;
+  for (int id=0;id<20;++id) {
+    auto &row=profiles[phase][id];
+    double square = (row[1+64*p+dest]+1.)/(row[0]+384.);
+    double tactic = (row[385+16*p+2*target+check]+1.)/(row[0]+96.);
+    double transition=1.;
+    if (last.previousPiece>0 && last.previousPiece<=6) {
+      const auto *hist=row+481+6*last.previousPiece;
+      double count=6.;
+      for (int j=0;j<6;++j) count+=hist[j];
+      transition=(hist[p]+1.)*6./count;
+    }
+    total += (last.profile==id ? 21. : 1.)*std::sqrt(square*tactic*transition);
+  }
+  return std::log(total/20.);
+}
+// Price every opposing capture, including attacks away from the moved piece.
+// Only credit a recapture if the reply is legal and doesn't simply drop its mover.
+static int danger(const Board &child, const Moves &replies) {
+  int loss = 0;
+  for (unsigned i=0; i<replies.n; ++i) {
+    Move r = replies.a[i];
+    auto next = child.makeMove(r);
+    if (mates(next)) return 100;
+    loss=std::max(loss,forkValue(next,r));
+    int cost = gain(child,r);
+    if (cost<=loss) continue;
+    Moves answers;
+    next.generateInto(answers);
+    int refund = 0;
+    for (auto a : answers) {
+      if (a.to!=r.to) continue;
+      auto end = next.makeMove(a);
+      int risk=0;
+      if (end.isAttacked(a.to,end.whiteToMove)) {
+        Moves trades;
+        end.generateInto(trades);
+        for (auto t:trades) if (t.to==a.to) {
+          auto finalBoard=end.makeMove(t);
+          int recover=finalBoard.isAttacked(t.to,finalBoard.whiteToMove)
+            ? value[pieceType(finalBoard.sq[t.to])] : 0;
+          risk=std::max(risk,gain(end,t)-recover);
+        }
+      }
+      refund = std::max(refund,gain(next,a)-risk);
+    }
+    loss = std::max(loss,cost-refund);
+  }
+  return loss;
+}
 Choice Table::pick(const Board &b, Last last, double seconds, int elo,
-                   std::span<const Move> legal, uint64_t seed, Policy predict,
-                   void *context) const {
+                   std::span<const Move> legal, uint64_t seed, Policy,
+                   void *) const {
   if (!h || legal.empty() || legal.size() > 256 ||
       (last.known && (last.move.from >= 64 || last.move.to >= 64)))
     return {};
@@ -69,11 +169,10 @@ Choice Table::pick(const Board &b, Last last, double seconds, int elo,
     if (m.from >= 64 || m.to >= 64 || !isColor(b.sq[m.from], b.whiteToMove) ||
         Board::moveToIndex(m, b.whiteToMove) < 0)
       return {};
-  double score[256]{};
-  int8_t safety[256]{};
+  double evidence[4][256]{};
   const int time = band(seconds);
   const int mask = time == 3 ? 0 : 1 << (3 * bucket(elo) + time);
-  auto lookup = [&]<int N>(int section, uint64_t key, int center) {
+  auto lookup = [&]<int N>(int section, uint64_t key, int center, double confidence) {
     auto p = data<Row<N>>(section), end = p + h->count[section];
     auto it = std::lower_bound(
         p, end, key, [](const Row<N> &row, uint64_t k) { return row.key < k; });
@@ -87,83 +186,111 @@ Choice Table::pick(const Board &b, Last last, double seconds, int elo,
                     : (s.code & 32768) ? relative(m, center)
                                        : code(m);
           if (id == s.code)
-            score[i] += s.weight * ((s.mask & mask) ? 1.5 : 1.);
+            evidence[section][i] += confidence * s.weight * ((s.mask & mask) ? 1.5 : 1.);
         }
   };
-  auto draw = [&](int level) -> Choice {
-    double sum = 0;
-    size_t best = 0;
-    for (size_t i = 0; i < legal.size(); i++)
-      if (score[i] > 0) {
-        if (level > 1) {
-          if (!safety[i])
-            safety[i] = safe(b, legal[i]) ? 1 : -1;
-          if (safety[i] < 0) {
-            score[i] = 0;
-            continue;
-          }
-        }
-        sum += score[i];
-        best = i;
-      }
-    if (sum == 0)
-      return {};
-    double x = double(mix(seed + level) >> 11) * 0x1p-53 * sum;
-    for (size_t i = 0; i < legal.size(); i++)
-      if ((x -= score[i]) < 0)
-        return {legal[i], level};
-    return {legal[best], level};
-  };
-  lookup.template operator()<4>(0, exact(b, data<uint64_t>(4)), 0);
-  if (auto c = draw(1); c.level)
-    return c;
+  lookup.template operator()<4>(0, exact(b, data<uint64_t>(4)), 0, 1.);
   if (last.known) {
-    for (int role = 0; role < 3; role++) {
-      int center = role == 0   ? last.move.from
-                   : role == 1 ? last.move.to
-                               : b.findKing(b.whiteToMove);
-      for (int r : {1, 2})
-        lookup.template operator()<4>(1, patch(b, last, center, r, role),
-                                      center);
-    }
-    if (auto c = draw(2); c.level)
-      return c;
-  }
-  lookup.template operator()<6>(2, skeleton(b), 0);
-  if (auto c = draw(3); c.level)
-    return c;
-  if (std::count_if(b.sq, b.sq + 64, [](Piece p) { return p != EMPTY; }) <=
-      12) {
-    for (size_t i = 0; i < legal.size(); i++)
-      for (int k = 0; k < 3; k++)
-        if (time == 3 || time == k)
-          score[i] += data<float>(3)[heat(b, legal[i], k)];
-    if (auto c = draw(4); c.level)
-      return c;
-  }
-  float logits[4352]{};
-  if (!predict || !predict(context, b, last, time, logits))
-    return {};
-  double peak = -INFINITY;
-  size_t best = 0;
-  for (size_t i = 0; i < legal.size(); i++) {
-    score[i] = logits[Board::moveToIndex(legal[i], b.whiteToMove)];
-    if (score[i] > peak) {
-      peak = score[i];
-      best = i;
+    for (int role=0; role<3; ++role) {
+      int center = role==0 ? last.move.from : role==1 ? last.move.to
+                                                        : b.findKing(b.whiteToMove);
+      for (int r : {1,2})
+        lookup.template operator()<4>(1,patch(b,last,center,r,role),
+                                      center,r==1 ? .12 : 1.);
     }
   }
-  if (!std::isfinite(peak))
-    return {};
-  for (size_t i = 0; i < legal.size(); i++)
-    score[i] = std::exp((score[i] - peak) / (time == 2 ? 1. : .8));
-  if (auto c = draw(5); c.level)
-    return c;
-  return {legal[best], 5}; // All legal options fail the veto.
+  lookup.template operator()<6>(2,skeleton(b),0,1.);
+  int pieces=0, balance=0, enemy=0;
+  for (auto p : b.sq) if (p) {
+    ++pieces;
+    bool ours=isColor(p,b.whiteToMove);
+    balance += (ours ? 1 : -1)*value[pieceType(p)];
+    enemy += !ours;
+  }
+  const bool ending=pieces<=12;
+  if (ending)
+    for (size_t i=0; i<legal.size(); ++i)
+      for (int k=0;k<3;++k)
+        if (time==3 || time==k)
+          evidence[3][i]+=data<float>(3)[heat(b,legal[i],k)];
+  double peak[4]{};
+  for (int k=0;k<4;++k)
+    for (size_t i=0;i<legal.size();++i)
+      peak[k]=std::max(peak[k],evidence[k][i]);
+  double best=-1e9;
+  Choice pick{};
+  int threeBudget=8000;
+  for (size_t i=0;i<legal.size();++i) {
+    auto m=legal[i];
+    auto child=b.makeMove(m);
+    Moves replies;
+    child.generateInto(replies);
+    const bool check=child.inCheck();
+    int p=pieceType(b.sq[m.from])-1;
+    double score=prior(ending?2:b.fullmove<=8?0:1,p,
+                       m.to^(b.whiteToMove?0:56),m.promo?6:victim(b,m),check,last);
+    // Levels identify the strongest supporting table, not an early exit.
+    constexpr double weights[]={13.,2.6,3.,4.};
+    double strongest=0;
+    int level=5;
+    for (int k=0;k<4;++k) if (peak[k]>0) {
+      double support=weights[k]*evidence[k][i]/peak[k];
+      if (k==1) support*=std::min(1.,peak[k]/1000.);
+      score+=support;
+      if (support>strongest) { strongest=support; level=k+1; }
+    }
+    if (!replies.n && check) return {m,level};
+    int twoBudget=1000000;
+    if (finish(child,replies,2,twoBudget)) {
+      if (best<900000) {best=900000;pick={m,level};}
+      continue;
+    }
+    if (best>=900000) continue;
+    if (check && threeBudget>0 && finish(child,replies,3,threeBudget)) {
+      best=800000;pick={m,level};continue;
+    }
+    if (best>=800000) continue;
+    int risk=danger(child,replies);
+    int net=gain(b,m)-risk;
+    bool draw=!replies.n || child.insufficientMaterial() || child.halfmove>=100;
+    if (risk==100) score-=100000;
+    else if (draw) score+=balance>1 ? -500 : balance<0 ? 500 : -4;
+    else {
+      score+=net<0 ? 45.*net : 12.*net;
+      if (check) score+=1.6+10.*forkValue(child,m);
+      if (balance>=0 && !last.history.empty()) {
+        auto repeats=std::count(last.history.begin(),last.history.end(),child.repetitionHash());
+        if (repeats) score-=repeats>=2 ? 240. : 9.;
+      }
+      if (victim(b,m)) score+=balance>1 ? 4. : 1.8;
+      if (ending) {
+        if (p==0 && b.isPassedPawn(m.from))
+          score+=4.+(b.whiteToMove ? m.to/8 : 7-m.to/8);
+        if (p==5) {
+          int king=b.findKing(!b.whiteToMove);
+          score+=2.*(dist(m.from,king)-dist(m.to,king));
+        }
+        if (enemy==1 && balance>=5) {
+          // Prefer positions where even the defender's most central escape
+          // stays near the edge. Bring our king up behind the box.
+          int center=0;
+          for (auto r:replies) {
+            int x=r.to%8,y=r.to/8;
+            center=std::max(center,std::min({x,7-x,y,7-y}));
+          }
+          score-=6.*center+3.*replies.n;
+          score-=4.*dist(child.findKing(true),child.findKing(false));
+        }
+      }
+    }
+    score+=.65*double(mix(seed+code(m))>>11)*0x1p-53;
+    if (score>best) { best=score; pick={m,level}; }
+  }
+  return pick;
 }
 } // namespace bullet
 #ifdef __OBJC__
-#import <CoreML/CoreML.h>
+
 #import <Foundation/Foundation.h>
 #include <fcntl.h>
 #include <mutex>
@@ -174,10 +301,6 @@ namespace bullet {
 static std::mutex gate;
 static Table db;
 static size_t mapped;
-static MLModel *network;
-static NSURL *folder;
-static MLMultiArray *input;
-static id<MLFeatureProvider> provider;
 static bool load() {
   if (db.h)
     return true;
@@ -208,7 +331,7 @@ static bool load() {
     }
     db = t;
     mapped = st.st_size;
-    folder = dir;
+
     return true;
   }
   return false;
@@ -223,79 +346,13 @@ void closeDB() {
     munmap(const_cast<Header *>(db.h), mapped);
   db = {};
   mapped = 0;
-  network = nil;
-  folder = nil;
-  input = nil;
-  provider = nil;
-}
-static bool neural(void *, const Board &b, Last last, int clock, float *out) {
-  NSError *error = nil;
-  if (!network) {
-    NSURL *url = [folder URLByAppendingPathComponent:@"bullet_l5.mlmodelc"];
-    if (![NSFileManager.defaultManager fileExistsAtPath:url.path])
-      url = [MLModel compileModelAtURL:[folder URLByAppendingPathComponent:
-                                                   @"bullet_l5.mlpackage"]
-                                 error:&error];
-    if (!url)
-      return false;
-    MLModelConfiguration *cfg = [MLModelConfiguration new];
-    cfg.computeUnits = MLComputeUnitsAll;
-    network = [MLModel modelWithContentsOfURL:url
-                                configuration:cfg
-                                        error:&error];
-    if (!network)
-      return false;
-    input = [[MLMultiArray alloc] initWithShape:@[ @1, @897 ]
-                                       dataType:MLMultiArrayDataTypeFloat32
-                                          error:&error];
-    if (!input) {
-      network = nil;
-      return false;
-    }
-    provider = [[MLDictionaryFeatureProvider alloc]
-        initWithDictionary:@{@"board" : input}
-                     error:&error];
-    if (!provider) {
-      network = nil;
-      return false;
-    }
-  }
-  const int flip = b.whiteToMove ? 0 : 56;
-  [input getMutableBytesWithHandler:^(void *ptr, NSInteger,
-                                      NSArray<NSNumber *> *) {
-    auto a = static_cast<float *>(ptr);
-    std::fill_n(a, 897, 0.f);
-    for (int i = 0; i < 64; i++)
-      if (auto p = b.sq[i])
-        a[(i ^ flip) * 12 + pieceType(p) - 1 + 6 * !isColor(p, b.whiteToMove)] =
-            1;
-    if (last.known) {
-      a[768 + (last.move.from ^ flip)] = 1;
-      a[832 + (last.move.to ^ flip)] = 1;
-    }
-    a[896] = clock == 3 ? .5f : clock * .5f;
-  }];
-  id<MLFeatureProvider> p = [network predictionFromFeatures:provider
-                                                      error:&error];
-  MLMultiArray *logits = [p featureValueForName:@"policy"].multiArrayValue;
-  if (logits.count != 4352 || logits.dataType != MLMultiArrayDataTypeFloat32 ||
-      logits.strides.lastObject.intValue != 1)
-    return false;
-  __block bool ok = false;
-  [logits getBytesWithHandler:^(const void *data, NSInteger n) {
-    if (n >= 17408) {
-      std::memcpy(out, data, 17408);
-      ok = true;
-    }
-  }];
-  return ok;
 }
 Choice select(const Board &b, Last last, double clock, int elo,
               std::span<const Move> moves, uint64_t seed) {
   std::lock_guard<std::mutex> lock(gate);
   if (!load())
     return {};
-  return db.pick(b, last, clock, elo, moves, seed, neural, nullptr);
+  return db.pick(b, last, clock, elo, moves, seed, nullptr, nullptr);
 }
 } // namespace bullet
 #endif

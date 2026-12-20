@@ -74,4 +74,8 @@ if __name__=='__main__':
  path,d=map(Path,sys.argv[1:3]);d.mkdir(exist_ok=True,parents=True)
  ingest(path,d)
  mine(d)
- subprocess.run([sys.executable,str(Path(__file__).with_name("bullet_train.py")),str(d)],check=True)
+ src=Path(__file__).resolve().with_name("bullet_profiles.cpp")
+ exe=(d/("profiles.exe" if os.name=="nt" else "profiles")).resolve()
+ cmd=["cl","/nologo","/O2","/EHsc","/std:c++20",str(src),"/Fe:"+str(exe)] if os.name=="nt" else ["c++","-O3","-std=c++20",str(src),"-o",str(exe)]
+ subprocess.run(cmd,cwd=d,check=True)
+ subprocess.run([str(exe),str(d/"moves.dat"),str(d/"BulletProfiles.inc")],check=True)
