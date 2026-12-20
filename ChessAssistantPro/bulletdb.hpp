@@ -150,6 +150,7 @@ enum class EngineMode : int { Stockfish, Maia, BulletDB };
 #ifdef __OBJC__
 bool openDB();
 void closeDB();
+void trimDB();
 Choice select(const Board &, Last, double, int, std::span<const Move>,
               uint64_t);
 #endif

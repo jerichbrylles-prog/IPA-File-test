@@ -555,9 +555,27 @@ static Provider CAPAnalyze(MLModel *model, SEL selector, Provider input,
 }
 
 static std::mutex capRouteGate;
+static dispatch_queue_t CAPResources(){
+    static dispatch_queue_t queue=dispatch_queue_create("cap.db.resources",DISPATCH_QUEUE_SERIAL);
+    return queue;
+}
+static void CAPReleaseInactive(){
+    dispatch_async(CAPResources(),^{
+        if(mode()!=EngineMode::BulletDB)bullet::closeDB();
+    });
+}
 static bullet::Choice CAPBullet(const cap::Board& b,int elo,uint64_t gen){
-    std::lock_guard<std::mutex> lock(capRouteGate);
+    std::unique_lock<std::mutex> lock(capRouteGate,std::defer_lock);
+    if(NSThread.isMainThread){
+        if(!lock.try_lock())return {};
+    }else lock.lock();
     if(gen!=gSearchGen.load() || mode()!=EngineMode::BulletDB || !b.validPosition())return {};
+    static bullet::Choice cached{};
+    static cap::Board previous{};
+    static uint64_t epoch=0;
+    static int lastElo=0;
+    if(epoch==gen && cached.level && elo==lastElo && previous.hash()==b.hash() &&
+       previous.halfmove==b.halfmove && previous.fullmove==b.fullmove)return cached;
     struct List {
         cap::Move items[256];size_t n=0;
         void push_back(cap::Move m){if(n<256)items[n++]=m;}
@@ -565,9 +583,7 @@ static bullet::Choice CAPBullet(const cap::Board& b,int elo,uint64_t gen){
     } legal;
     b.generateInto(legal);
     if(!legal.n)return {};
-    static cap::Board previous{};
     static bullet::Last last{};
-    static uint64_t epoch=0;
     static std::array<uint64_t,128> history{};
     static size_t used=0;
     static int profile=-1;
@@ -594,8 +610,8 @@ static bullet::Choice CAPBullet(const cap::Board& b,int elo,uint64_t gen){
         last.history={history.data(),used};
         last.profile=profile;
     }
-    previous=b;epoch=gen;
-    return bullet::select(b,last,-1,elo,{legal.items,legal.n},b.hash());
+    previous=b;epoch=gen;lastElo=elo;cached={};
+    return cached=bullet::select(b,last,-1,elo,{legal.items,legal.n},b.hash());
 }
 
 static Provider CAPHookedPrediction(MLModel *model, SEL sel, Provider features, NSError **error) {
@@ -625,17 +641,23 @@ static Provider CAPHookedPrediction(MLModel *model, SEL sel, Provider features, 
                         CAPUILog(@"[BulletDB] bridge missing current FEN");return nil;
                     }
                     MLMultiArray* rating=CAPArray(features,@"self_elo",@[@1],true);
+                    const auto started=cap::Clock::now();
                     auto choice=CAPBullet(board,rating[0].intValue,myGen);
+                    const double elapsed=std::chrono::duration<double,std::milli>(cap::Clock::now()-started).count();
+                    if(!choice.level && myGen==gSearchGen.load())
+                        CAPUILog(@"[BulletDB] no move, busy or terminal");
                     if(!choice.level||myGen!=gSearchGen.load())return nil;
-                    cap::Prediction out{};
-                    out.moveLogits.fill(-100.f);
-                    out.moveLogits[cap::Board::moveToIndex(choice.move,board.whiteToMove)]=0;
+                    auto out=std::make_unique<cap::Prediction>();
+                    out->moveLogits.fill(-100.f);
+                    const auto index=cap::Board::moveToIndex(choice.move,board.whiteToMove);
+                    if(static_cast<size_t>(index)>=out->moveLogits.size())return nil;
+                    out->moveLogits[index]=0;
                     auto desc=model.modelDescription.outputDescriptionsByName;
-                    Provider result=CAPOutput(out,desc[@"move_logits"].multiArrayConstraint.dataType,
+                    Provider result=CAPOutput(*out,desc[@"move_logits"].multiArrayConstraint.dataType,
                         desc[@"value_logits"].multiArrayConstraint.dataType);
                     if(myGen!=gSearchGen.load()||mode()!=EngineMode::BulletDB)return nil;
                     choice.move.toUCI();
-                    CAPUILog([NSString stringWithFormat:@"[BulletDB] bridge L%d %s",choice.level,choice.move.uci]);
+                    CAPUILog([NSString stringWithFormat:@"[BulletDB] L%d %s %.2fms %@",choice.level,choice.move.uci,elapsed,NSThread.isMainThread?@"UI":@"worker"]);
                     return result;
                 }
                 Provider output = CAPAnalyze(model, sel, features, snapshot, fallback);
@@ -743,11 +765,13 @@ static void CAPInsertDebugLogButton(id panel) {
 static IMP capMaiaSwitch;
 static char capBulletKey;
 static void CAPTransition(EngineMode next){
-    std::lock_guard<std::mutex> lock(capRouteGate);
     if(mode()==next)return;
     gEngineMode.store(int(next));
     ++gSearchGen;++capTicket;
-    if(next!=EngineMode::BulletDB)bullet::closeDB();
+    if(next!=EngineMode::BulletDB)CAPReleaseInactive();
+    else dispatch_async(CAPResources(),^{
+        if(mode()==EngineMode::BulletDB && !bullet::openDB())CAPUILog(@"[BulletDB] open failed");
+    });
 }
 static void CAPRefreshToggle(){
     NSUserDefaults* d=NSUserDefaults.standardUserDefaults;
@@ -776,6 +800,7 @@ static void CAPAddBullet(id panel){
     UISwitch* old=objc_getAssociatedObject(panel,&capBulletKey);
     if(mode()==EngineMode::BulletDB)maia.on=NO;
     if([old isDescendantOfView:panel]){
+        if(!old.userInteractionEnabled)return;
         if(old.enabled || !maia || !capMaiaSwitch){
             old.on=old.enabled && mode()==EngineMode::BulletDB;
             return;
@@ -807,21 +832,43 @@ static void CAPAddBullet(id panel){
     db.on=db.enabled && mode()==EngineMode::BulletDB;
     db.accessibilityLabel=@"Bullet DB";
     __weak id weakPanel=panel;__weak UISwitch* native=maia;
+    __weak UISwitch* weakDB=db;
     [db addAction:[UIAction actionWithHandler:^(UIAction* action){
         UISwitch* sender=(UISwitch*)action.sender;
-        id owner=weakPanel;if(!owner)return;
-        if(sender.on&&!bullet::openDB()){
-            sender.on=NO;label.text=@"Bullet DB - missing or invalid database";CAPUILog(label.text);return;
-        }
-        if(!native){sender.on=NO;return;}
-        native.on=NO;
-        [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"CAPBulletDB"];
-        CAPTransition(sender.on?EngineMode::BulletDB:EngineMode::Stockfish);
-        // Ask the host for its prediction
-        // transport. CAPHookedPrediction supplies only the database move.
-        reinterpret_cast<void(*)(id,SEL,id)>(capMaiaSwitch)(owner,sel_registerName("swMaia:"),sender);
-        native.on=NO;
-        CAPRefreshToggle();
+        const BOOL enable=sender.on;
+        const auto token=gSearchGen.load();
+        void (^apply)(BOOL)=^(BOOL ok){
+            UISwitch* control=weakDB;
+            UISwitch* host=native;
+            id owner=weakPanel;
+            if(!control)return;
+            control.userInteractionEnabled=YES;
+            if(!owner || !host || objc_getAssociatedObject(owner,&capBulletKey)!=control ||
+               token!=gSearchGen.load() || control.on!=enable){
+                control.on=mode()==EngineMode::BulletDB;
+                CAPReleaseInactive();
+                return;
+            }
+            if(!ok){
+                control.on=NO;label.text=@"Bullet DB - missing or invalid database";
+                CAPUILog(label.text);return;
+            }
+            label.text=@"Bullet DB (Pure Database)";
+            host.on=NO;
+            [NSUserDefaults.standardUserDefaults setBool:enable forKey:@"CAPBulletDB"];
+            CAPTransition(enable?EngineMode::BulletDB:EngineMode::Stockfish);
+            reinterpret_cast<void(*)(id,SEL,id)>(capMaiaSwitch)(owner,sel_registerName("swMaia:"),control);
+            host.on=NO;
+            CAPRefreshToggle();
+        };
+        if(!enable){apply(YES);return;}
+        sender.userInteractionEnabled=NO;
+        dispatch_async(CAPResources(),^{
+            @autoreleasepool {
+                BOOL ready=bullet::openDB();
+                dispatch_async(dispatch_get_main_queue(),^{apply(ready);});
+            }
+        });
     }] forControlEvents:UIControlEventValueChanged];
     UIStackView* line=[[UIStackView alloc] initWithArrangedSubviews:@[label,db]];
     line.spacing=8;line.alignment=UIStackViewAlignmentCenter;
@@ -857,15 +904,19 @@ __attribute__((constructor)) static void CAPStart() {
         CAPUILog(@"[BulletDB] using prediction bridge");
         CAPRefreshToggle();
         [NSNotificationCenter.defaultCenter addObserverForName:NSUserDefaultsDidChangeNotification
-            object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *) { CAPRefreshToggle(); }];
+            object:nil queue:nil usingBlock:^(NSNotification *) {
+                static std::atomic<bool> scheduled{false};
+                if(!scheduled.exchange(true))dispatch_async(dispatch_get_main_queue(),^{
+                    scheduled.store(false);CAPRefreshToggle();
+                });
+            }];
         Class panel = objc_getClass("CHSettingsPanel");
         SEL sw=sel_registerName("swMaia:");
         if(panel&&class_getInstanceMethod(panel,sw))
             MSHookMessageEx(panel,sw,reinterpret_cast<IMP>(CAPSwitchMaia),&capMaiaSwitch);
         [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
             object:nil queue:nil usingBlock:^(NSNotification*){
-                std::lock_guard<std::mutex> lock(capRouteGate);
-                if(mode()==EngineMode::BulletDB){++gSearchGen;bullet::closeDB();}
+                dispatch_async(CAPResources(),^{bullet::trimDB();});
             }];
         SEL build = sel_registerName("build"), populate = sel_registerName("populate");
         if (panel && class_getInstanceMethod(panel, build))

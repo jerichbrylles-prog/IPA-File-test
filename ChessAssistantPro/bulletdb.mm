@@ -1,4 +1,5 @@
 #include "bulletdb.hpp"
+#include <chrono>
 namespace bullet {
 bool Table::valid(size_t size) const {
   if (!h || size < 64 || size > 35000000 || std::memcmp(h->magic, "BLDB", 4) ||
@@ -219,8 +220,16 @@ Choice Table::pick(const Board &b, Last last, double seconds, int elo,
       peak[k]=std::max(peak[k],evidence[k][i]);
   double best=-1e9;
   Choice pick{};
-  int threeBudget=8000;
-  for (size_t i=0;i<legal.size();++i) {
+  // One budget per board. Never skip the immediate mate and material screens.
+  const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(4);
+  int threeBudget=2400, twoBudget=24000;
+  // Examine forcing moves first so quiet candidates cannot starve a mating check.
+  std::array<unsigned char,256> order{};
+  size_t front=0, back=legal.size();
+  for(size_t k=0;k<legal.size();++k)
+    order[b.makeMove(legal[k]).inCheck()?front++:--back]=static_cast<unsigned char>(k);
+  for (size_t j=0;j<legal.size();++j) {
+    const size_t i=order[j];
     auto m=legal[i];
     auto child=b.makeMove(m);
     Moves replies;
@@ -240,12 +249,12 @@ Choice Table::pick(const Board &b, Last last, double seconds, int elo,
       if (support>strongest) { strongest=support; level=k+1; }
     }
     if (!replies.n && check) return {m,level};
-    int twoBudget=1000000;
-    if (finish(child,replies,2,twoBudget)) {
+    if (best>=900000) continue;
+    if (std::chrono::steady_clock::now()>=deadline) threeBudget=0;
+    if (twoBudget>0 && finish(child,replies,2,twoBudget)) {
       if (best<900000) {best=900000;pick={m,level};}
       continue;
     }
-    if (best>=900000) continue;
     if (check && threeBudget>0 && finish(child,replies,3,threeBudget)) {
       best=800000;pick={m,level};continue;
     }
@@ -340,6 +349,12 @@ bool openDB() {
   std::lock_guard<std::mutex> lock(gate);
   return load();
 }
+void trimDB() {
+  std::lock_guard<std::mutex> lock(gate);
+  // The mapping is read-only and file-backed. Release resident pages without
+  // forcing another whole-file checksum on the next prediction.
+  if (db.h) madvise(const_cast<Header *>(db.h), mapped, MADV_DONTNEED);
+}
 void closeDB() {
   std::lock_guard<std::mutex> lock(gate);
   if (db.h)
@@ -349,7 +364,10 @@ void closeDB() {
 }
 Choice select(const Board &b, Last last, double clock, int elo,
               std::span<const Move> moves, uint64_t seed) {
-  std::lock_guard<std::mutex> lock(gate);
+  std::unique_lock<std::mutex> lock(gate,std::defer_lock);
+  if (NSThread.isMainThread) {
+    if (!lock.try_lock() || !db.h) return {};
+  } else lock.lock();
   if (!load())
     return {};
   return db.pick(b, last, clock, elo, moves, seed, nullptr, nullptr);
