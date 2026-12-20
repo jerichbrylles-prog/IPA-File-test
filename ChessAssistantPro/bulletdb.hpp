@@ -56,6 +56,7 @@ struct Last {
   bool capture = false, known = false;
   int previousPiece = 0;
   int profile = -1;
+  uint16_t avoidOpening = 0;
   std::span<const uint64_t> history{};
 };
 inline uint64_t patch(const Board &b, Last l, int center, int r, int role) {

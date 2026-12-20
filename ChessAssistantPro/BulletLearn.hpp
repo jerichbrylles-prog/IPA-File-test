@@ -67,6 +67,29 @@ struct List{
     Move* begin(){return items;} Move* end(){return items+n;}
     void push_back(Move m){if(n<256)items[n++]=m;}
 };
+// A skipped board is accepted only if a legal two-ply replay reproduces the FEN.
+inline Last inferReply(const Board& before,const Board& now,int prior){
+    Last result{};
+    auto match=[&](const Board& parent,int piece){
+        List replies;parent.generateInto(replies);
+        for(auto m:replies){
+            if(now.sq[m.from]!=EMPTY || !isColor(now.sq[m.to],parent.whiteToMove))continue;
+            if(parent.makeMove(m).hash()!=now.hash())continue;
+            result={m,parent.sq[m.to]!=EMPTY ||
+                (pieceType(parent.sq[m.from])==1 && m.to==parent.epSquare),true};
+            result.previousPiece=piece;
+            return true;
+        }
+        return false;
+    };
+    if(before.whiteToMove!=now.whiteToMove)match(before,prior);
+    else if(now.fullmove==before.fullmove+1){
+        List moves;before.generateInto(moves);
+        for(auto m:moves)if(now.sq[m.from]!=before.sq[m.from] &&
+            match(before.makeMove(m),pieceType(before.sq[m.from])))break;
+    }
+    return result;
+}
 struct Game{
     Move moves[400];int count=0;float white=.5f;
     static Board start(){return Board::fromFEN("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");}
@@ -90,6 +113,49 @@ struct Game{
         return count>=8;
     }
 };
+// Single study writer. Each atomic entry packs a 32-bit fingerprint, count
+// and twice the points scored. Skip saturated buckets instead of blocking play.
+struct Repertoire {
+    std::array<std::atomic<uint64_t>,65536> slots{};
+    uint64_t sample(uint64_t key,unsigned points=3){
+        const uint64_t tag=key&0xffffffff00000000ULL;
+        for(unsigned j=0;j<4;j++){
+            auto& cell=slots[(key+j)&65535];
+            uint64_t row=cell.load(std::memory_order_relaxed);
+            if(row && (row>>32)!=(tag>>32))continue;
+            if(points<=2 && (row&65535)<32767){
+                row=(row|tag)+1+(uint64_t(points)<<16);
+                cell.store(row,std::memory_order_relaxed);
+            }
+            return row;
+        }
+        return 0;
+    }
+    static uint64_t replyKey(const Board& b,Move m,Last last){
+        return mix(b.hash() ^ code(m) ^ (last.known?uint64_t(code(last.move))<<32:0));
+    }
+    static uint64_t structureKey(const Board& b,Move m){
+        return mix(skeleton(b)^plan(b,m)^0xa71c5935ULL);
+    }
+    void observe(const Game& game){
+        Board b=Game::start();Last last{};
+        for(int i=0;i<std::min(game.count,20);++i){
+            Move m=game.moves[i];
+            unsigned points=unsigned(2*(b.whiteToMove?game.white:1-game.white));
+            sample(replyKey(b,m,last),points);
+            sample(structureKey(b,m),points);
+            last.move=m;last.known=true;b=b.makeMove(m);
+        }
+    }
+    double bias(const Board& b,Move m,Last last){
+        auto quality=[](uint64_t row){
+            double n=double(row&65535),points=double((row>>16)&65535);
+            return (points-n)/(n+16.);
+        };
+        return quality(sample(replyKey(b,m,last)))+.6*quality(sample(structureKey(b,m)));
+    }
+};
+inline Repertoire repertoire;
 enum class Topic { Routine, Material, Finish, Defeat };
 Topic review(const Board&,Move);
 inline int phase(const Board& b){

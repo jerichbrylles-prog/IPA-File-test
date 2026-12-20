@@ -591,14 +591,7 @@ static bullet::Choice CAPBullet(const cap::Board& b,int elo,uint64_t gen){
     if(epoch!=gen){last={};used=0;}
     else if(previous.hash()!=b.hash()){
         const int prior=last.known?pieceType(previous.sq[last.move.to]):0;
-        last={};
-        List replies;previous.generateInto(replies);
-        for(auto m:replies)if(previous.makeMove(m).hash()==b.hash()){
-            last={m,previous.sq[m.to]!=cap::EMPTY||
-                (cap::pieceType(previous.sq[m.from])==1&&m.to==previous.epSquare),true};
-            last.previousPiece=prior;
-            break;
-        }
+        last=bullet::learn::inferReply(previous,b,prior);
     }
     if(epoch!=gen || previous.hash()!=b.hash()){
         if(!last.known){used=0;profile=static_cast<int>(arc4random_uniform(20));}
@@ -612,7 +605,15 @@ static bullet::Choice CAPBullet(const cap::Board& b,int elo,uint64_t gen){
         last.profile=profile;
     }
     previous=b;epoch=gen;lastElo=elo;cached={};
-    cached=bullet::select(b,last,-1,elo,{legal.items,legal.n},b.hash());
+    // Serialized by capRouteGate. Refreshing the same board returns the cached arrow.
+    struct Opening {uint64_t hash;uint16_t move;};
+    static Opening recent[256]{};
+    auto& priorOpening=recent[bullet::mix(b.hash())%256];
+    last.avoidOpening=b.fullmove<=3 && priorOpening.hash==b.hash()?priorOpening.move:0;
+    uint64_t seed=b.hash();
+    if(b.fullmove<=10)arc4random_buf(&seed,sizeof(seed));
+    cached=bullet::select(b,last,-1,elo,{legal.items,legal.n},seed);
+    if(b.fullmove<=3 && cached.level==1)priorOpening={b.hash(),bullet::code(cached.move)};
     if(cached.level)CAPReview(b,cached.move,gen);
     return cached;
 }

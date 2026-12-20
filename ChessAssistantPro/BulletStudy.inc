@@ -51,6 +51,14 @@ static bullet::learn::Topic capTopic=bullet::learn::Topic::Routine;
 static void CAPStudyStep(){
     using namespace bullet::learn;
     CAPStudyInit();
+    // Index each human record once per launch, including newly appended imports.
+    // Repeated training epochs must never inflate opening statistics.
+    static NSUInteger indexed=0;
+    for(int i=0;i<6 && indexed<capGames.count;++i){
+        NSString* row=capGames[indexed++];
+        Game record;
+        if(row.length && record.parse(row.UTF8String))repertoire.observe(record);
+    }
     if(capValidation.count<64)return;
     Game game;
     if(!capEval && capBatch<64 && capBatch%2==1 && capStage>=0 && capGames.count){

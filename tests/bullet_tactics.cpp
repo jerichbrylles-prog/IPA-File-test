@@ -18,6 +18,21 @@ static bool forcesTwo(const Board &b, const char *uci) {
   return finish(child, replies, 2, budget);
 }
 int main() {
+  auto start=learn::Game::start();
+  auto e4=start.makeMove(legal(start,"e2e4"));
+  auto sicilian=e4.makeMove(legal(e4,"c7c5"));
+  for(auto parent:{start,e4}){
+    auto reply=learn::inferReply(parent,sicilian,1);
+    assert(reply.known && code(reply.move)==code(legal(e4,"c7c5")));
+  }
+  assert(!learn::inferReply(start,start,0).known);
+  learn::Game game;
+  assert(game.parse("B e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6"));
+  auto last=readLast("e2e4",false);
+  learn::repertoire.observe(game);
+  assert(learn::repertoire.bias(e4,legal(e4,"c7c5"),last)>0);
+  assert(learn::repertoire.bias(e4,legal(e4,"e7e5"),last)==0);
+  assert(learn::repertoire.bias(start,legal(start,"e2e4"),{})<0);
   auto b = Board::fromFEN("5QQQ/8/2p5/1kP1Q3/4K3/p3B3/8/8 w - - 15 61");
   assert(forcesTwo(b, "g8b3"));
   assert(!forcesTwo(b, "e4d3"));

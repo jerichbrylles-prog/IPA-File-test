@@ -229,6 +229,10 @@ Choice Table::pick(const Board &b, Last last, double seconds, int elo,
     for (size_t i=0;i<legal.size();++i)
       peak[k]=std::max(peak[k],evidence[k][i]);
   double best=-1e9;
+  const bool opening=b.fullmove<=10 && !ending && peak[0]>0 && !b.inCheck();
+  double lottery=-1e9,repeat=-1e9;
+  Choice alternate{},previous{};
+  bool bestQuiet=false;
   Choice pick{};
   // One budget per board. Never skip the immediate mate and material screens.
   const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(4);
@@ -304,8 +308,25 @@ Choice Table::pick(const Board &b, Last last, double seconds, int elo,
         }
       }
     }
+    // Only vary quiet moves with exact human support and no immediate loss.
+    // Tactical wins, forced finishes and positions outside the book retain precedence.
+    bool quiet=opening && !risk && !draw && !check && !victim(b,m) && !m.promo;
+    if(quiet && evidence[0][i]>0 && evidence[0][i]>=peak[0]*.015 &&
+       std::find(last.history.begin(),last.history.end(),child.repetitionHash())==last.history.end()){
+      double frequency=evidence[0][i]/peak[0];
+      double context=std::clamp(score-13.*frequency,-16.,16.);
+      double u=(double(mix(seed^mix(code(m)))>>12)+.5)*0x1p-52;
+      double drawScore=.64*std::log(frequency)+.16*context+
+          learn::repertoire.bias(b,m,last)-std::log(-std::log(u));
+      if(code(m)==last.avoidOpening){repeat=drawScore;previous={m,1};}
+      else if(drawScore>lottery){lottery=drawScore;alternate={m,1};}
+    }
     score+=.65*double(mix(seed+code(m))>>11)*0x1p-53;
-    if (score>best) { best=score; pick={m,level}; }
+    if (score>best) { bestQuiet=quiet;best=score; pick={m,level}; }
+  }
+  if(bestQuiet && best<800000){
+    if(alternate.level)return alternate;
+    if(repeat>-1e9)return previous;
   }
   return pick;
 }
