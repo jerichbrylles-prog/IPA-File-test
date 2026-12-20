@@ -40,7 +40,7 @@ struct Duel {
         int pieces=int(std::count_if(board.sq,board.sq+64,[](Piece p){return p!=EMPTY;}));
         for(auto m:moves){
             auto child=board.makeMove(m);
-            auto e=model.eval(encode(board,m,child,pieces,last));
+            auto e=model.predict(board,m,child,pieces,last);
             float score=e.logit+e.outcome;
             if(score>best){best=score;pick=m;}
         }

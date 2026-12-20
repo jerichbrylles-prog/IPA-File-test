@@ -33,6 +33,23 @@ int main(int argc,char**argv){
  assert(g.parse("W e2e4 e7e5 g1f3 b8c6 f1c4 d7d6 b1c3 c8g4 f3e5 g4d1 c4f7 e8e7 c3d5"));
  study(n,g,0,&check);
  assert(check.n[Mate]==1 && check.n[Center]>=2);
+ auto candidateModel=initial;
+ candidateModel.pattern[MateNow]=0;
+ auto metrics=study(candidateModel,g,.0001f);
+ assert(metrics.mates==1 && candidateModel.pattern[MateNow]>0);
+ Net restored{};
+ assert(restorePolicy(restored,&candidateModel,sizeof(Net)));
+ assert(restored.pattern==candidateModel.pattern);
+ assert(restorePolicy(restored,&candidateModel,offsetof(Net,pattern)));
+ assert(restored.pattern[MateNow]==0 && restored.policy[0]==candidateModel.policy[0]);
+ assert(restored.residual.actor[0]==candidateModel.residual.actor[0]);
+ assert(restorePolicy(restored,&candidateModel,offsetof(Net,pattern),initial.pattern));
+ assert(restored.pattern==initial.pattern && restored.policy[0]==candidateModel.policy[0]);
+ assert(restorePolicy(restored,&candidateModel,offsetof(Net,residual)));
+ assert(restored.residual.actor[0]==0 && restored.policy[0]==candidateModel.policy[0]);
+ assert(!restorePolicy(restored,&candidateModel,sizeof(Net)-1));
+ candidateModel.pattern[MateNow]=7.f;
+ assert(!restorePolicy(restored,&candidateModel,sizeof(Net)) && restored.valid());
  assert(g.parse("W e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 c4f7 e8f7"));
  study(n,g,0,&check);
  assert(check.n[Offer]>=1);
@@ -89,6 +106,7 @@ int main(int argc,char**argv){
   emit("policy",base.policy);emit("result",base.result);
   for(int i=0;i<D;++i)emit("residual.hidden["+std::to_string(i)+"]",base.residual.hidden[i]);
   emit("residual.actor",base.residual.actor);emit("residual.critic",base.residual.critic);
+  emit("pattern",base.pattern);
   file<<"return n; }();\n";
   if(!file)return 4;
  }

@@ -93,7 +93,7 @@ static void CAPScanScoreboard(){
     }
     else if(status && lastScore>0 && now-lastScore<=20)message=status;
     if(message && ![previous isEqualToString:message]){
-        if(status && !searching)capPostGame.store(128);
+        if(status && !searching)capPostGame.store(capReviewSteps);
         previous=message;
         CAPUILog([@"[Match] Visible UI - " stringByAppendingString:message]);
     }

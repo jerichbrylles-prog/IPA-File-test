@@ -95,6 +95,28 @@ int main() {
   b = Board::fromFEN("8/8/8/8/3N1k2/1K6/8/2q5 w - - 0 1");
   auto m = legal(b, "d4e2");
   assert(forkValue(b.makeMove(m),m) == 6);
+  auto fork=normal.predict(b,m,b.makeMove(m),4,-1);
+  assert(fork.cues[learn::DoubleAttack] && fork.cues[learn::MajorAttack]);
+  auto promoted=normal;
+  promoted.pattern[learn::DoubleAttack]+=1;
+  auto predicted=promoted.predict(b,m,b.makeMove(m),4,-1);
+  assert(std::abs(predicted.logit-fork.logit-1.f)<1e-5f);
+  auto pinned=Board::fromFEN("4r2k/8/8/8/8/8/4R1b1/4K3 w - - 0 1");
+  int budget=24;
+  assert(pinned.isAttacked(14,true) && recapture(pinned,14,4,budget)==0);
+  auto unpinned=Board::fromFEN("7k/8/8/8/8/8/4R1b1/4K3 w - - 0 1");
+  assert(recapture(unpinned,14,4,budget)==3);
+  auto finishBoard=Board::fromFEN("rn6/1pp3p1/3b1Npk/p6r/3P1P1Q/7P/PP3KP1/R1B1R3 w - - 0 24");
+  auto forced=finishBoard.makeMove(legal(finishBoard,"h4g5"));
+  assert(forced.inCheck());
+  budget=0;assert(forcingLoss(forced,0,budget)==0);
+  budget=4800;assert(forcingLoss(forced,0,budget)==90);
+  for(auto fen:{"7k/8/P7/8/8/8/8/1K6 w - - 0 1","1k6/8/8/8/8/p7/8/7K b - - 0 1"}){
+    auto race=Board::fromFEN(fen);
+    auto push=legal(race,race.whiteToMove?"a6a7":"a3a2");
+    auto features=normal.predict(race,push,race.makeMove(push),3,-1);
+    assert(features.cues[learn::OutsideSquare] && features.cues[learn::SixthOrSeventh]);
+  }
   for (auto &phase : profiles)
     for (auto &row : phase) {
       unsigned transitions = 0;

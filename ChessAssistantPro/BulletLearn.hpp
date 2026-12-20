@@ -1,11 +1,13 @@
 #pragma once
 #include "bulletdb.hpp"
+#include "BulletPatterns.hpp"
 #include <string_view>
 namespace bullet::learn {
 constexpr int N=36,H=12,D=8;
 using Features=std::array<float,N>;
 struct Example {
     Features x{};
+    Patterns cues{};
     float h[H]{},deep[D]{},logit=0, outcome=0;
 };
 inline Features encode(const Board& b,Move m,const Board& child,int pieces,int lastTo){
@@ -42,6 +44,7 @@ struct Adapter {
 struct Net {
     float w[H][N]{}, policy[H]{}, result[H]{};
     Adapter residual{};
+    Patterns pattern{};
     void init(){
         unsigned seed=123;
         auto randWeight=[&](){seed=1664525u*seed+1013904223u;return (float(seed>>8)/16777216.f-.5f)*.48f;};
@@ -68,7 +71,14 @@ struct Net {
         e.outcome=1.f/(1.f+std::exp(-e.outcome));
         return e;
     }
+    Example predict(const Board& b,Move m,const Board& child,int pieces,int lastTo,int replies=-1)const{
+        auto e=eval(encode(b,m,child,pieces,lastTo));
+        e.cues=patterns(b,m,child,pieces,e.x[17]!=0,e.x[26]!=0,e.x[27]!=0,replies);
+        for(int i=0;i<PatternCount;++i)e.logit+=pattern[i]*e.cues[i];
+        return e;
+    }
     bool valid()const{
+        for(float v:pattern)if(!(std::abs(v)<=6))return false;
         for(int i=0;i<D;i++){
             for(float v:residual.hidden[i])if(!(std::abs(v)<=12))return false;
             if(!(std::abs(residual.actor[i])<=12 && std::abs(residual.critic[i])<=12))return false;
@@ -82,11 +92,17 @@ struct Net {
 };
 Net snapshot();
 void publish(const Net&);
-struct List{
-    Move items[256];int n=0;
-    Move* begin(){return items;} Move* end(){return items+n;}
-    void push_back(Move m){if(n<256)items[n++]=m;}
-};
+// Accepted models from both earlier layouts are prefixes of this one. Do
+// not carry partial gradients or validation scores across a format change.
+inline bool restorePolicy(Net& output,const void* bytes,size_t n,const Patterns& seed={}){
+    if(!bytes || (n!=sizeof(Net) && n!=offsetof(Net,pattern) && n!=offsetof(Net,residual)))return false;
+    Net candidate{};
+    candidate.pattern=seed;
+    std::memcpy(&candidate,bytes,n);
+    if(!candidate.valid())return false;
+    output=candidate;
+    return true;
+}
 // A skipped board is accepted only if a legal two-ply replay reproduces the FEN.
 inline Last inferReply(const Board& before,const Board& now,int prior,Move* first=nullptr){
     if(first)*first={};
@@ -294,6 +310,7 @@ struct Metrics {
     int n=0,hits=0,similar=0,discounted=0,examplePly=0;
     float strongest=0;
     Move example{};
+    int tactical=0,endings=0,mates=0;
 };
 inline Metrics study(Net& model,const Game& game,float rate,Skills* stats=nullptr,const Skills* focus=nullptr,const Situation* context=nullptr,const ReviewWindow* window=nullptr,const ReviewWindow* hard=nullptr){
     const int weak=focus?focus->extreme(true):-1;
@@ -305,7 +322,7 @@ inline Metrics study(Net& model,const Game& game,float rate,Skills* stats=nullpt
         for(int k=0;k<l.n;k++){
             auto m=l.items[k];
             if(code(m)==code(played))target=k;
-            a[k]=model.eval(encode(b,m,b.makeMove(m),pieces,last));
+            a[k]=model.predict(b,m,b.makeMove(m),pieces,last);
             if(a[k].logit>a[best].logit)best=k;
         }
         if(target<0)return {};
@@ -317,7 +334,7 @@ inline Metrics study(Net& model,const Game& game,float rate,Skills* stats=nullpt
         metric.loss+=cost;
         auto child=b.makeMove(played);
         const auto* reply=t+1<game.count?&game.moves[t+1]:nullptr;
-        unsigned mask=(stats||focus)?themes(b,played,child,pieces,reply,y):0;
+        unsigned mask=(stats||focus||rate>0)?themes(b,played,child,pieces,reply,y):0;
         if(stats){
             stats->record(mask,best==target,cost);
             if(mask&(1u<<Mate)){
@@ -348,10 +365,28 @@ inline Metrics study(Net& model,const Game& game,float rate,Skills* stats=nullpt
             float baseline=0;
             for(int k=0;k<l.n;k++)baseline+=a[k].logit/sum*a[k].outcome;
             emphasis*=reinforcement(y,baseline,game.count-t-1);
+            // A mistake selects a human lesson, never a label from our own move.
+            // A rare finish or fork should survive a batch of routine opening plies.
+            const bool mate=mask&(1u<<Mate);
+            const bool tactic=mask&((1u<<Fork)|(1u<<Line)|(1u<<Defense));
+            const bool ending=mask&(1u<<Ending);
+            metric.tactical+=tactic;metric.endings+=ending;metric.mates+=mate;
+            float focusGain=1.f;
+            if(y>=.5f && !punished){
+                if(mate)focusGain=2.f;
+                else if(tactic || ending)focusGain=1.15f;
+                if(hard && (tactic || ending || mate)){
+                    for(int i=0;i<16;++i)if(hard->age[i] &&
+                        hard->entries[i].stage==(ending?2:b.fullmove<=8?0:1)){
+                        focusGain+=.25f;break;
+                    }
+                }
+            }
             Net grad{};
             for(auto& row:grad.residual.hidden)for(float& v:row)v=0;
             for(int k=0;k<l.n;k++){
                 auto& e=a[k];float err=(float(k==target)-e.logit/sum)*(punished?.25f:emphasis);
+                for(int i=0;i<PatternCount;++i)grad.pattern[i]+=err*e.cues[i];
                 float outcome=k==target?.15f*delta:0.f;
                 float back[H]{};
                 for(int r=0;r<D;r++){
@@ -372,7 +407,13 @@ inline Metrics study(Net& model,const Game& game,float rate,Skills* stats=nullpt
                     grad.policy[i]+=err*e.h[i];grad.result[i]+=outcome*e.h[i];
                 }
             }
-            auto step=[&](float& v,float g){v=std::clamp(v+rate*g,-12.f,12.f);};
+            // Learn the sparse pattern residual faster than the pre-trained backbone.
+            // The finish feature is rare and only fires on a legal checkmate.
+            for(int i=0;i<PatternCount;++i){
+                float lr=std::min(.015f,rate*(i==MateNow?150.f:12.f));
+                model.pattern[i]=std::clamp(model.pattern[i]+lr*focusGain*grad.pattern[i],-6.f,6.f);
+            }
+            auto step=[&](float& v,float g){v=std::clamp(v+.2f*rate*g,-12.f,12.f);};
             for(int r=0;r<D;r++){
                 step(model.residual.actor[r],grad.residual.actor[r]);
                 step(model.residual.critic[r],grad.residual.critic[r]);

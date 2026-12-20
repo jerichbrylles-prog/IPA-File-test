@@ -162,3 +162,53 @@ The offline fit accepted 8 of 61 batches on 3,856 human records. The 64-game
 validation loss sum fell from 10,782.4 to 10,742.9. Paired trials scored
 3 wins, 14 draws and 3 losses. These gates cannot guarantee stronger play.
 The released fresh-install model includes the accepted updates.
+
+## BulletDB 23 Plus
+
+The policy now learns a 40-coefficient residual from the human archive. The
+same legal candidate features feed training, validation, paired policy games
+and selection. They cover mating replies, checks, double attacks, exposure,
+development, activity and pawn races. The existing network takes smaller
+steps. Recent risk contexts increase the emphasis on human examples in
+the affected phase. Neither predicted moves nor self-test results supply
+training labels. The tactical screen now checks legal recaptures and adds a
+bounded check-response screen. Incomplete lines cannot prove a forced mate.
+
+Fresh installs start with the 608 floats from the final accepted model.
+Its little-endian SHA-256 is
+`a9f46739d3ecd122dee766a56bc28ec18c5436ad5fe89118369e9fbcf9d88dc7`.
+Legacy checkpoints preserve the user's learned network and receive the new
+pattern coefficients. Old partial validation runs restart. The app saves
+remaining post-game review steps and no longer clears them on a new board.
+Review still depends on observing the game and on available iOS execution time.
+
+### Offline 1+0 comparison
+
+Each row used 50 seed pairs (230062 through 230111) with colors reversed
+against the fixed 20-player build at `da209d7`. Both sides began at the
+standard position. The nominal setting was 2600. Each side had 60 seconds
+of decision time and no increment. No game reached the clock limit.
+
+| BulletDB 23 configuration | Wins | Draws | Losses | Points |
+| --- | ---: | ---: | ---: | ---: |
+| Previous learning run at `16cef55` | 35 | 19 | 46 | 44.5 |
+| New code with initial weights held fixed | 51 | 23 | 26 | 62.5 |
+| New code with one study trial after each game | 58 | 12 | 30 | 64.0 |
+| New code with final weights held fixed | 58 | 17 | 25 | 66.5 |
+
+The desktop learner reviewed both sides and attempted one 64-record batch
+after each game. It accepted 21 trials over 523,418 archive plies, counting
+repeat study. The fixed 64-game validation loss fell from 10,742.86 to
+10,472.34. Unaided policy mate choices improved from 7/18 to 17/18. The
+selector with its rules enabled solved all 28 immediate and 119 two-move
+mate fixtures. Across a separate 100-game human replay it matched 4,130 of
+10,216 recorded moves with no illegal choices.
+
+The same-seed final versus initial difference was +4 points per 100
+(approximate 95% paired bootstrap interval −7.5 to +15.5). Directly pitting
+the two weight sets against one another on seeds 596203 through 596252,
+with identical profiles and reversed colors, yielded 49 wins, 17 draws
+and 34 losses for the final model (57.5 points, interval 48 to 67). The
+results support a stronger overall release. They do not establish a
+guaranteed improvement from training or a particular Elo. Desktop training
+was accelerated between games. Phone scheduling and latency can differ.

@@ -39,6 +39,10 @@ static bullet::learn::Match capMatch;
 static bullet::learn::Priorities capPriorities;
 static std::atomic<int> capStylePressure[2]{{-1},{-1}};
 static NSUInteger capAudit=0;
+// Include validation, two capped policy games and the publish step.
+// A quick rematch must not cancel the previous game's study burst.
+static constexpr int capReviewSteps=152;
+static std::atomic<int> capPostGame{0};
 struct CAPProgress {
     bullet::learn::Net trial;
     bullet::learn::Skills current,base,test;
@@ -55,10 +59,11 @@ static void CAPCheckpoint(){
     NSDictionary* state=@{@"weights":[NSData dataWithBytes:&active length:sizeof(active)],
         @"cursor":@(capCursor),@"epoch":@(capEpoch),@"fen":capLastFen?capLastFen:@"",
         @"segment":@(capSegment),@"accepted":@(capUpdates),
+        @"reviewRemaining":@(capPostGame.load()),
         @"priorities":[NSData dataWithBytes:&capPriorities length:sizeof(capPriorities)],
         @"match2":[NSData dataWithBytes:&capMatch length:sizeof(capMatch)],
         @"duel2":[NSData dataWithBytes:&capDuel length:sizeof(capDuel)],@"audit":@(capAudit),
-        @"progress2":[NSData dataWithBytes:&progress length:sizeof(progress)]};
+        @"progress3":[NSData dataWithBytes:&progress length:sizeof(progress)]};
     if(![state writeToURL:CAPStudyURL(@"model.plist") error:nil])CAPUILog(@"[Memory] Checkpoint failed");
 }
 static void CAPStudyInit(){
@@ -69,34 +74,35 @@ static void CAPStudyInit(){
         arrayByAddingObjectsFromArray:CAPStudyLines(CAPStudyURL(@"imports.txt"))];
     NSDictionary* state=[NSDictionary dictionaryWithContentsOfURL:CAPStudyURL(@"model.plist") error:nil];
     NSData* payload=state[@"weights"];
-    // Older checkpoints end just before the residual adapter. Its readouts start at zero.
-    constexpr size_t legacy=offsetof(bullet::learn::Net,residual);
-    if([payload isKindOfClass:NSData.class] && (payload.length==sizeof(capCandidate)||payload.length==legacy)){
-        std::memcpy(&capCandidate,payload.bytes,payload.length);
-        if(capCandidate.valid()){
-            bullet::learn::publish(capCandidate);
-            capEpoch=[state[@"epoch"] unsignedIntegerValue];
-            capCursor=std::min([state[@"cursor"] unsignedIntegerValue],capGames.count);
-        }
+    bool loaded=[payload isKindOfClass:NSData.class] &&
+        bullet::learn::restorePolicy(capCandidate,payload.bytes,payload.length,bullet::learn::snapshot().pattern);
+    if(loaded){
+        bullet::learn::publish(capCandidate);
+        capEpoch=[state[@"epoch"] unsignedIntegerValue];
+        capCursor=std::min([state[@"cursor"] unsignedIntegerValue],capGames.count);
+        int idle=0;
+        capPostGame.compare_exchange_strong(idle,std::clamp([state[@"reviewRemaining"] intValue],0,capReviewSteps));
+        NSData* notes=state[@"priorities"];
+        if([notes isKindOfClass:NSData.class] && notes.length==sizeof(capPriorities))
+            std::memcpy(&capPriorities,notes.bytes,sizeof(capPriorities));
+        if(capPriorities.hard.next<0 || capPriorities.hard.next>=16)capPriorities={};
+        NSData* match=state[@"match2"];
+        if([match isKindOfClass:NSData.class] && match.length==sizeof(capMatch))
+            std::memcpy(&capMatch,match.bytes,sizeof(capMatch));
+        if(capMatch.length<0 || capMatch.length>256)capMatch={};
     }
     capCandidate=bullet::learn::snapshot();
-    NSData* data=state[@"progress2"];
-    if(!data && state[@"progress1"]){
+    NSData* data=loaded?state[@"progress3"]:nil;
+    if(loaded && !data && (state[@"progress1"] || state[@"progress2"])){
         capUpdates=[state[@"accepted"] unsignedIntegerValue];capSegment=[state[@"segment"] unsignedIntegerValue];
         capLastFen=state[@"fen"];
-        CAPUILog(@"[Memory] Migrated accepted policy. Restarting legacy trial on the expanded archive.");
+        CAPUILog(@"[Memory] Restored previous policy and archive cursor. Starting a new pattern trial.");
     }
     if([data isKindOfClass:NSData.class] && data.length==sizeof(CAPProgress)){
         CAPProgress v{};
         std::memcpy(&v,data.bytes,sizeof(v));
         if(v.trial.valid() && v.batch<=64 && v.eval<=64 && (!v.eval || v.batch==64) &&
            v.window.next>=0 && v.window.next<16){
-            NSData* notes=state[@"priorities"];
-            if(notes.length==sizeof(capPriorities))std::memcpy(&capPriorities,notes.bytes,sizeof(capPriorities));
-            if(capPriorities.hard.next<0 || capPriorities.hard.next>=16)capPriorities={};
-            NSData* match=state[@"match2"];
-            if(match.length==sizeof(capMatch))std::memcpy(&capMatch,match.bytes,sizeof(capMatch));
-            if(capMatch.length<0 || capMatch.length>256)capMatch={};
             NSData* duel=state[@"duel2"];
             if(duel.length==sizeof(capDuel))std::memcpy(&capDuel,duel.bytes,sizeof(capDuel));
             if(!capDuel.valid())capDuel={};
@@ -133,6 +139,7 @@ static void CAPTrainRecord(const bullet::learn::Game& game,float rate){
                 m.strongest>.5f?@"similar pawn structure":@"similar move context"];
     }
     if(m.discounted)[line appendFormat:@" Reduced weight on %d loose pieces captured next.",m.discounted];
+    [line appendFormat:@" Tactical examples %d, ending plies %d, mates %d.",m.tactical,m.endings,m.mates];
     CAPUILog(line);
 }
 static void CAPStudyStep(){
@@ -197,6 +204,10 @@ static void CAPStudyStep(){
         ++capAudit;capDuel={};
     }
     CAPUILog([NSString stringWithFormat:@"[Tactics] Policy mate-in-one solved %d -> %d of %d (current vs trial)",capBaseStats.matesSolved,capTrialStats.matesSolved,capBaseStats.n[Mate]]);
+    CAPUILog([NSString stringWithFormat:@"[Study] Human move matches, current to trial. Forks %d -> %d/%d, defense %d -> %d/%d, endings %d -> %d/%d",
+        capBaseStats.hits[Fork],capTrialStats.hits[Fork],capTrialStats.n[Fork],
+        capBaseStats.hits[Defense],capTrialStats.hits[Defense],capTrialStats.n[Defense],
+        capBaseStats.hits[Ending],capTrialStats.hits[Ending],capTrialStats.n[Ending]]);
     if(!better)CAPUILog(!capCandidate.valid()?@"[Study] Invalid weights.":
         capTrial>=capBaseline?@"[Study] Prediction loss did not improve. Keeping current model.":
         @"[Study] A skill or paired game check failed. Keeping current model.");
@@ -218,7 +229,6 @@ static void CAPStudyStep(){
     capEval=capBatch=0;capBaseline=capTrial=0;
 }
 // Grant a short, bounded replay burst after a game. One utility job at a time.
-static std::atomic<int> capPostGame{0};
 static void CAPStudySchedule(){
     static std::atomic<bool> pending{false};
     if(mode()!=EngineMode::BulletDB || pending.exchange(true))return;
@@ -257,7 +267,6 @@ static void CAPRecordBoard(cap::Board board){
             NSMutableString* line=[NSMutableString string];
             int repeats=1;
             if(!last.known){
-                capPostGame.store(0);
                 ++capSegment;capMatch={};capPriorities.pending={};
                 CAPUILog([NSString stringWithFormat:@"[Board] Segment %lu, %@",
                     (unsigned long)capSegment,board.hash()==Game::start().hash()?@"starting position":@"first observation or gap"]);
@@ -312,7 +321,7 @@ static void CAPRecordBoard(cap::Board board){
                 if(!legal.n && board.inCheck()){capStage=phase(board);capTopic=Topic::Defeat;}
 
                 [line appendFormat:@"%@ ",result];
-                capPostGame.store(128);
+                capPostGame.store(capReviewSteps);
                 CAPUILog([@"[Memory] Observed terminal board " stringByAppendingString:result]);
             }
             else if(repeats>=3 || board.halfmove>=100)CAPUILog(@"[Board] Draw may be claimed. Result unconfirmed.");

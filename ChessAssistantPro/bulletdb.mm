@@ -136,37 +136,64 @@ static double prior(int phase, int p, int dest, int target, bool check, const La
   }
   return std::log(total/(profileCount+std::max(0,profileCount-20)+(last.profile>=0?5.:0.)));
 }
-// Price every opposing capture, including attacks away from the moved piece.
-// Only credit a recapture if the reply is legal and doesn't simply drop its mover.
-static int danger(const Board &child, const Moves &replies) {
+// Only legal recaptures count. A pinned defender cannot refund a lost piece.
+// Stop at the fourth recapture, or when the other side declines the trade.
+static int recapture(const Board& b,int square,int remaining,int& budget) {
+  if (!remaining || budget<=0 || !b.isAttacked(square,b.whiteToMove)) return 0;
+  --budget;
+  Moves answers;
+  b.generateInto(answers);
+  int refund=0;
+  for (auto a:answers) if (a.to==square) {
+    int taken=gain(b,a);
+    if (taken>refund)
+      refund=std::max(refund,taken-recapture(b.makeMove(a),square,remaining-1,budget));
+  }
+  return refund;
+}
+// Check a forcing reply against every escape. Never report a forced line
+// with incomplete evidence. The shared allowance limits work on dense boards.
+static int forcingLoss(const Board& checked,int taken,int& budget) {
+  Moves escapes;
+  checked.generateInto(escapes);
+  if (!escapes.n) return 100;
+  if (checked.halfmove>=100 || budget<=0) return 0;
+  int worst=90;
+  for(auto escape:escapes) {
+    auto after=checked.makeMove(escape);
+    if (after.halfmove>=100) return 0;
+    Moves threats;
+    after.generateInto(threats);
+    int cost=0;
+    for(auto m:threats) {
+      if (--budget<0) return 0;
+      const auto next=after.makeMove(m);
+      if (mates(next)) {cost=90;break;}
+      // Ignore a defended capture unless the immediate exchange wins material.
+      int win=gain(after,m);
+      if (win>cost && next.isAttacked(m.to,next.whiteToMove))
+        win-=value[pieceType(next.sq[m.to])];
+      cost=std::max(cost,win);
+    }
+    if (cost<90) worst=std::min(worst,taken+cost-gain(checked,escape));
+    if (worst<=0) return 0;
+  }
+  return worst;
+}
+static int danger(const Board &child, const Moves &replies,int& budget) {
   int loss = 0;
   for (unsigned i=0; i<replies.n; ++i) {
     Move r = replies.a[i];
     auto next = child.makeMove(r);
-    if (mates(next)) return 100;
-    loss=std::max(loss,forkValue(next,r));
     int cost = gain(child,r);
-    if (cost<=loss) continue;
-    Moves answers;
-    next.generateInto(answers);
-    int refund = 0;
-    for (auto a : answers) {
-      if (a.to!=r.to) continue;
-      auto end = next.makeMove(a);
-      int risk=0;
-      if (end.isAttacked(a.to,end.whiteToMove)) {
-        Moves trades;
-        end.generateInto(trades);
-        for (auto t:trades) if (t.to==a.to) {
-          auto finalBoard=end.makeMove(t);
-          int recover=finalBoard.isAttacked(t.to,finalBoard.whiteToMove)
-            ? value[pieceType(finalBoard.sq[t.to])] : 0;
-          risk=std::max(risk,gain(end,t)-recover);
-        }
-      }
-      refund = std::max(refund,gain(next,a)-risk);
+    if (next.inCheck()) {
+      loss=std::max(loss,forcingLoss(next,cost,budget));
+      if (loss==100) return 100;
+      loss=std::max(loss,forkValue(next,r));
     }
-    loss = std::max(loss,cost-refund);
+    if (cost<=loss) continue;
+    int exchanges=24;
+    loss=std::max(loss,cost-recapture(next,r.to,4,exchanges));
   }
   return loss;
 }
@@ -237,7 +264,7 @@ Choice Table::pick(const Board &b, Last last, double seconds, int elo,
   Choice pick{};
   // One budget per board. Never skip the immediate mate and material screens.
   const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(4);
-  int threeBudget=2400, twoBudget=24000;
+  int threeBudget=2400, twoBudget=24000, defenseBudget=4800;
   // Examine forcing moves first so quiet candidates cannot starve a mating check.
   std::array<unsigned char,256> order{};
   size_t front=0, back=legal.size();
@@ -253,7 +280,7 @@ Choice Table::pick(const Board &b, Last last, double seconds, int elo,
     int p=pieceType(b.sq[m.from])-1;
     double score=prior(ending?2:b.fullmove<=8?0:1,p,
                        m.to^(b.whiteToMove?0:56),m.promo?6:victim(b,m),check,last);
-    auto estimate=model.eval(learn::encode(b,m,child,pieces,last.known?last.move.to:-1));
+    auto estimate=model.predict(b,m,child,pieces,last.known?last.move.to:-1,int(replies.n));
     score+=std::clamp(1.35*estimate.logit+1.5*(estimate.outcome-.5),-8.,8.);
     // Small tie-break inside human-supported choices. Never change the tactical screens.
     if(last.pressure>=0 && !ending && (evidence[0][i]>0 || evidence[2][i]>0)){
@@ -274,29 +301,27 @@ Choice Table::pick(const Board &b, Last last, double seconds, int elo,
     }
     if (!replies.n && check) return {m,level};
     if (best>=900000) continue;
-    if (std::chrono::steady_clock::now()>=deadline) threeBudget=0;
-    if (twoBudget>0 && finish(child,replies,2,twoBudget)) {
+    if (std::chrono::steady_clock::now()>=deadline) threeBudget=defenseBudget=0;
+    int repeats=child.halfmove?int(std::count(last.history.begin(),last.history.end(),child.hash())):0;
+    bool draw=!replies.n || child.insufficientMaterial() || child.halfmove>=100 || repeats>=2;
+    if (!draw && twoBudget>0 && finish(child,replies,2,twoBudget)) {
       if (best<900000) {best=900000;pick={m,level};}
       continue;
     }
-    if (check && threeBudget>0 && finish(child,replies,3,threeBudget)) {
+    if (!draw && check && threeBudget>0 && finish(child,replies,3,threeBudget)) {
       best=800000;pick={m,level};continue;
     }
     if (best>=800000) continue;
-    int risk=danger(child,replies);
+    int risk=draw?0:danger(child,replies,defenseBudget);
     int net=gain(b,m)-risk;
-    bool draw=!replies.n || child.insufficientMaterial() || child.halfmove>=100;
-    if (risk==100) score-=100000;
-    else if (draw) score+=balance>1 ? -500 : balance<0 ? 500 : -4;
+    if (risk>=90) score-=risk==100?100000:90000;
+    else if (draw) score+=balance>0 ? -500 : balance<0 ? 500 : -4;
     else {
       score+=net<0 ? 45.*net : 12.*net;
       if (check) score+=1.6+10.*forkValue(child,m);
       // Pawn moves and captures are irreversible. Other moves clear en passant,
       // so their ordinary hash is already canonical without generating replies.
-      if (balance>=0 && child.halfmove && !last.history.empty()) {
-        auto repeats=std::count(last.history.begin(),last.history.end(),child.hash());
-        if (repeats) score-=repeats>=2 ? 240. : 9.;
-      }
+      if (balance>=0 && repeats) score-=9.;
       if (victim(b,m)) score+=balance>1 ? 4. : 1.8;
       if (ending) {
         if (p==0 && b.isPassedPawn(m.from))
@@ -345,8 +370,9 @@ learn::Topic learn::review(const Board& b,Move m){
     auto child=b.makeMove(m);
     Moves replies;child.generateInto(replies);
     if(!replies.n)return child.inCheck()?Topic::Routine:Topic::Finish;
-    int cost=danger(child,replies);
-    if(cost==100)return Topic::Defeat;
+    int threats=4800;
+    int cost=danger(child,replies,threats);
+    if(cost>=90)return Topic::Defeat;
     if(cost>gain(b,m))return Topic::Material;
     int budget=6000;
     if(finish(child,replies,2,budget))return Topic::Routine;
