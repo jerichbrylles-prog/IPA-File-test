@@ -1,6 +1,7 @@
 #include "BulletLearn.hpp"
+#include <cstdio>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
-// Serial utility queue. No live FEN, engine prediction or host result enters study.
+// Private position journal. Only archive moves serve as training labels.
 static dispatch_queue_t CAPStudyQueue(){
     static dispatch_queue_t q=dispatch_queue_create("cap.human.study",
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_UTILITY,0));
@@ -26,6 +27,32 @@ static bullet::learn::Net capCandidate;
 static bullet::learn::Skills capCurrent,capBaseStats,capTrialStats;
 static NSUInteger capEpoch=0;
 static double capBaseline=0,capTrial=0;
+static NSUInteger capReviewIndex=0;
+static bullet::learn::ReviewWindow capWindow;
+
+static NSInteger capStage=-1,capPiece=0;
+static bullet::learn::Topic capTopic=bullet::learn::Topic::Routine;
+static NSString* capLastFen;
+static NSUInteger capSegment=0,capUpdates=0;
+struct CAPProgress {
+    bullet::learn::Net trial;
+    bullet::learn::Skills current,base,test;
+    bullet::learn::ReviewWindow window;
+    NSUInteger batch,eval,index;
+    double baseline,cost;
+    NSInteger stage,piece;
+    bullet::learn::Topic topic;
+};
+static void CAPCheckpoint(){
+    auto active=bullet::learn::snapshot();
+    CAPProgress progress{capCandidate,capCurrent,capBaseStats,capTrialStats,capWindow,
+        capBatch,capEval,capReviewIndex,capBaseline,capTrial,capStage,capPiece,capTopic};
+    NSDictionary* state=@{@"weights":[NSData dataWithBytes:&active length:sizeof(active)],
+        @"cursor":@(capCursor),@"epoch":@(capEpoch),@"fen":capLastFen?capLastFen:@"",
+        @"segment":@(capSegment),@"accepted":@(capUpdates),
+        @"progress1":[NSData dataWithBytes:&progress length:sizeof(progress)]};
+    if(![state writeToURL:CAPStudyURL(@"model.plist") error:nil])CAPUILog(@"[Memory] Checkpoint failed");
+}
 static void CAPStudyInit(){
     if(capGames)return;
     auto bundle=NSBundle.mainBundle;
@@ -43,14 +70,26 @@ static void CAPStudyInit(){
         }
     }
     capCandidate=bullet::learn::snapshot();
+    NSData* data=state[@"progress1"];
+    if([data isKindOfClass:NSData.class] && data.length==sizeof(CAPProgress)){
+        CAPProgress v{};
+        std::memcpy(&v,data.bytes,sizeof(v));
+        if(v.trial.valid() && v.batch<=64 && v.eval<=64 && (!v.eval || v.batch==64) &&
+           v.window.next>=0 && v.window.next<16){
+            capCandidate=v.trial;capCurrent=v.current;capBaseStats=v.base;capTrialStats=v.test;
+            capWindow=v.window;capBatch=v.batch;capEval=v.eval;capReviewIndex=v.index;
+            capBaseline=v.baseline;capTrial=v.cost;capStage=v.stage;capPiece=v.piece;capTopic=v.topic;
+            capLastFen=state[@"fen"];capSegment=[state[@"segment"] unsignedIntegerValue];
+            capUpdates=[state[@"accepted"] unsignedIntegerValue];
+            CAPUILog([NSString stringWithFormat:@"[Memory] Restored segment %lu, training %lu/64, validation %lu/64, accepted %lu",
+                (unsigned long)capSegment,(unsigned long)capBatch,(unsigned long)capEval,(unsigned long)capUpdates]);
+        }
+    }
     CAPUILog([NSString stringWithFormat:@"[Study] human archive cursor %lu",(unsigned long)capCursor]);
 }
-static NSUInteger capReviewIndex=0;
-static bullet::learn::ReviewWindow capWindow;
-static uint64_t capSituationGen=0;
 static void CAPTrainRecord(const bullet::learn::Game& game,float rate){
     using namespace bullet::learn;
-    if(capSituationGen!=gSearchGen.load())capWindow={};
+
     auto m=study(capCandidate,game,rate,nullptr,&capCurrent,nullptr,&capWindow);
     capWindow.advance();
     ++capBatch;
@@ -71,8 +110,6 @@ static void CAPTrainRecord(const bullet::learn::Game& game,float rate){
     if(m.discounted)[line appendFormat:@" Reduced weight on %d loose pieces captured next.",m.discounted];
     CAPUILog(line);
 }
-static NSInteger capStage=-1,capPiece=0;
-static bullet::learn::Topic capTopic=bullet::learn::Topic::Routine;
 static void CAPStudyStep(){
     using namespace bullet::learn;
     CAPStudyInit();
@@ -117,7 +154,8 @@ static void CAPStudyStep(){
             (unsigned long)capEval,capBaseline,capTrial]);
         return;
     }
-    bool better=capCandidate.valid() && capTrial<capBaseline && capTrialStats.safe(capBaseStats);
+    bool better=capCandidate.valid() && capTrial<capBaseline && capTrialStats.safe(capBaseStats) && capTrialStats.matesSolved>=capBaseStats.matesSolved;
+    CAPUILog([NSString stringWithFormat:@"[Tactics] Policy mate-in-one solved %d -> %d of %d (current vs trial)",capBaseStats.matesSolved,capTrialStats.matesSolved,capBaseStats.n[Mate]]);
     if(!better)CAPUILog(!capCandidate.valid()?@"[Study] Invalid weights.":
         capTrial>=capBaseline?@"[Study] Prediction loss did not improve. Keeping current model.":
         @"[Study] A skill regressed beyond tolerance. Keeping current model.");
@@ -132,11 +170,9 @@ static void CAPStudyStep(){
             [report appendFormat:@" %s %d/%d",labels[i],capCurrent.hits[i],capCurrent.n[i]];
         CAPUILog(report);
     }
-    NSData* weights=[NSData dataWithBytes:&capCandidate length:sizeof(capCandidate)];
-    NSDictionary* state=@{@"weights":weights,@"cursor":@(capCursor),@"epoch":@(capEpoch)};
-    BOOL saved=[state writeToURL:CAPStudyURL(@"model.plist") error:nil];
-    CAPUILog([NSString stringWithFormat:@"[Study] %lu games %@ %.2f -> %.2f %@",
-        (unsigned long)capBatch,better?@"accepted":@"rejected",capBaseline,capTrial,saved?@"saved":@"save failed"]);
+    if(better)++capUpdates;
+    CAPUILog([NSString stringWithFormat:@"[Study] %@ loss %.2f -> %.2f. Accepted updates %lu",
+        better?@"Accepted":@"Rejected",capBaseline,capTrial,(unsigned long)capUpdates]);
     capEval=capBatch=0;capBaseline=capTrial=0;
 }
 static void CAPStudySchedule(){
@@ -153,8 +189,57 @@ static void CAPStudySchedule(){
                 CAPUILog(state==1?@"[Study] Paused while inactive.":state==2?@"[Study] Paused for temperature.":
                     state==3?@"[Study] Paused for Low Power Mode.":@"[Study] Human archive study active.");
             }
-            if(!state)CAPStudyStep();
+            if(!state){CAPStudyStep();CAPCheckpoint();}
             pending.store(false);
+        }
+    });
+}
+static void CAPRecordBoard(cap::Board board){
+    dispatch_async(CAPStudyQueue(),^{
+        @autoreleasepool {
+            using namespace bullet::learn;
+            CAPStudyInit();
+            NSString* fen=[NSString stringWithUTF8String:board.toFEN().c_str()];
+            if([fen isEqualToString:capLastFen])return;
+            cap::Board parent{};
+            cap::Move first{};
+            bullet::Last last{};
+            if(capLastFen.length && cap::Board::tryFromFEN(capLastFen.UTF8String,parent))
+                last=inferReply(parent,board,0,&first);
+            NSMutableString* line=[NSMutableString string];
+            if(!last.known)++capSegment;
+            [line appendFormat:@"%.3f %lu ",NSDate.date.timeIntervalSince1970,(unsigned long)capSegment];
+            if(!last.known)[line appendString:@"start/gap "];
+            else for(auto m:{first,last.move}){
+                if(m.from==m.to)continue;
+                m.toUCI();
+                [line appendFormat:@"%s ",m.uci];
+                auto topic=review(parent,m);
+                if(topic!=Topic::Routine){
+                    capStage=phase(parent);capPiece=cap::pieceType(parent.sq[m.from]);capTopic=topic;
+                    CAPUILog([NSString stringWithFormat:@"[Review] %@ %s %@. Reviewing archive examples.",
+                        parent.whiteToMove?@"White":@"Black",m.uci,topic==Topic::Material?@"material risk":
+                        topic==Topic::Finish?@"possible missed finish":@"mate danger"]);
+                }
+                auto child=parent.makeMove(m);
+                capWindow.observe(Situation::from(child,{m,parent.sq[m.to]!=cap::EMPTY ||
+                    (cap::pieceType(parent.sq[m.from])==1 && m.to==parent.epSquare),true}));
+                parent=child;
+            }
+            List legal;board.generateInto(legal);
+            if(!legal.n){
+                NSString* result=board.inCheck()?(board.whiteToMove?@"0-1":@"1-0"):@"stalemate";
+                [line appendFormat:@"%@ ",result];
+                CAPUILog([@"[Memory] Observed terminal board " stringByAppendingString:result]);
+            }
+            [line appendFormat:@"%@\n",fen];
+            NSData* bytes=[line dataUsingEncoding:NSUTF8StringEncoding];
+            FILE* file=std::fopen(CAPStudyURL(@"positions.log").fileSystemRepresentation,"ab");
+            bool ok=file && std::fwrite(bytes.bytes,1,bytes.length,file)==bytes.length;
+            if(file && std::fclose(file))ok=false;
+            if(!ok)CAPUILog(@"[Memory] Position write failed");
+            else capLastFen=fen;
+            CAPCheckpoint();
         }
     });
 }
@@ -169,8 +254,7 @@ static void CAPReview(cap::Board board,cap::Move move,uint64_t gen,bullet::Last 
                capForeground.permits(capForeground.snapshot()) &&
                NSProcessInfo.processInfo.thermalState<NSProcessInfoThermalStateSerious &&
                !NSProcessInfo.processInfo.lowPowerModeEnabled){
-                if(capSituationGen!=gen)capWindow={};
-                capSituationGen=gen;
+                CAPStudyInit();
                 capWindow.observe(Situation::from(board,observed));
                 auto topic=review(board,move);
                 if(topic!=Topic::Routine || capStage<0){

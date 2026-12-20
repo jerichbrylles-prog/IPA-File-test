@@ -648,6 +648,7 @@ static Provider CAPHookedPrediction(MLModel *model, SEL sel, Provider features, 
                     }
                     MLMultiArray* rating=CAPArray(features,@"self_elo",@[@1],true);
                     const auto started=cap::Clock::now();
+                    CAPRecordBoard(board);
                     auto choice=CAPBullet(board,rating[0].intValue,myGen);
                     const double elapsed=std::chrono::duration<double,std::milli>(cap::Clock::now()-started).count();
                     if(!choice.level && myGen==gSearchGen.load())

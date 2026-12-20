@@ -68,7 +68,8 @@ struct List{
     void push_back(Move m){if(n<256)items[n++]=m;}
 };
 // A skipped board is accepted only if a legal two-ply replay reproduces the FEN.
-inline Last inferReply(const Board& before,const Board& now,int prior){
+inline Last inferReply(const Board& before,const Board& now,int prior,Move* first=nullptr){
+    if(first)*first={};
     Last result{};
     auto match=[&](const Board& parent,int piece){
         List replies;parent.generateInto(replies);
@@ -86,7 +87,7 @@ inline Last inferReply(const Board& before,const Board& now,int prior){
     else if(now.fullmove==before.fullmove+1){
         List moves;before.generateInto(moves);
         for(auto m:moves)if(now.sq[m.from]!=before.sq[m.from] &&
-            match(before.makeMove(m),pieceType(before.sq[m.from])))break;
+            match(before.makeMove(m),pieceType(before.sq[m.from]))){if(first)*first=m;break;}
     }
     return result;
 }
@@ -212,6 +213,7 @@ inline unsigned themes(const Board& b,Move m,const Board& child,int pieces,const
 struct Skills {
     int n[SkillCount]{},hits[SkillCount]{};
     double loss[SkillCount]{};
+    int matesSolved=0;
     void record(unsigned mask,bool hit,double cost){
         for(int i=0;i<SkillCount;i++)if(mask&(1u<<i)){
             ++n[i];hits[i]+=hit;loss[i]+=cost;
@@ -291,7 +293,14 @@ inline Metrics study(Net& model,const Game& game,float rate,Skills* stats=nullpt
         auto child=b.makeMove(played);
         const auto* reply=t+1<game.count?&game.moves[t+1]:nullptr;
         unsigned mask=(stats||focus)?themes(b,played,child,pieces,reply,y):0;
-        if(stats)stats->record(mask,best==target,cost);
+        if(stats){
+            stats->record(mask,best==target,cost);
+            if(mask&(1u<<Mate)){
+                auto prediction=b.makeMove(l.items[best]);
+                List escapes;prediction.generateInto(escapes);
+                stats->matesSolved+=prediction.inCheck() && !escapes.n;
+            }
+        }
         ++metric.n;metric.hits+=best==target;
         if(rate>0){
             // Reduce imitation of punished loose pieces, retain the actual outcome target.

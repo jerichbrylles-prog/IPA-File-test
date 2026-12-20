@@ -54,17 +54,17 @@ int main(int argc,char**argv){
  };
  Net base=initial,trial=base;
  double best=evaluate(base,current);
- std::cout<<"before "<<best<<"\n";
+ std::cout<<"mates before "<<current.matesSolved<<"/"<<current.n[Mate]<<" before "<<best<<"\n";
  int count=0,updates=0,batches=0;
  while(std::getline(input,row)){
   assert(g.parse(row));study(trial,g,.0001f,nullptr,&current);++count;
   if(count%64==0||input.peek()==EOF){
    ++batches;double loss=evaluate(trial,candidate);
-   if(trial.valid()&&loss<best && candidate.safe(current)){current=candidate;best=loss;base=trial;++updates;}
+   if(trial.valid()&&loss<best && candidate.safe(current)&&candidate.matesSolved>=current.matesSolved){current=candidate;best=loss;base=trial;++updates;}
    else trial=base;
   }
  }
- std::cout<<count<<" games "<<updates<<"/"<<batches<<" accepted, loss "<<best<<"\n";
+ std::cout<<"mates after "<<current.matesSolved<<" "<<count<<" games "<<updates<<"/"<<batches<<" accepted, loss "<<best<<"\n";
  for(int i=0;i<SkillCount;i++)std::cout<<labels[i]<<" "<<current.hits[i]<<"/"<<current.n[i]<<" ";
  std::cout<<std::endl;
  assert(count>0 && updates>0);

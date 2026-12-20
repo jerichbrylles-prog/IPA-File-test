@@ -22,7 +22,10 @@ int main() {
   auto e4=start.makeMove(legal(start,"e2e4"));
   auto sicilian=e4.makeMove(legal(e4,"c7c5"));
   for(auto parent:{start,e4}){
-    auto reply=learn::inferReply(parent,sicilian,1);
+    Move first{};
+    auto reply=learn::inferReply(parent,sicilian,1,&first);
+    if(parent.whiteToMove)assert(code(first)==code(legal(start,"e2e4")));
+    else assert(first.from==first.to);
     assert(reply.known && code(reply.move)==code(legal(e4,"c7c5")));
   }
   assert(!learn::inferReply(start,start,0).known);
