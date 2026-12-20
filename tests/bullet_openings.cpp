@@ -16,7 +16,7 @@ int main(int argc,char** argv){
  if(*first){last=readLast(first,false);b=b.makeMove(last.move);}
  auto moves=b.generateLegalMoves();std::map<std::string,int> tally;
  for(int i=0;i<100;i++){
- last.profile=i%20;
+ last.profile=i%int(std::size(profiles[0]));
  auto m=db.pick(b,last,-1,2000,moves,mix(i+1),nullptr,nullptr).move;
  if(code(m)==last.avoidOpening)return 3;
  last.avoidOpening=code(m);

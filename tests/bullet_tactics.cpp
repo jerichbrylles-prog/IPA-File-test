@@ -1,3 +1,4 @@
+#include "../ChessAssistantPro/BulletReview.hpp"
 #include "../ChessAssistantPro/bulletdb.mm"
 #include <cassert>
 #include <cstdio>
@@ -18,6 +19,8 @@ static bool forcesTwo(const Board &b, const char *uci) {
   return finish(child, replies, 2, budget);
 }
 int main() {
+  assert(learn::reinforcement(1,.5f,0)>learn::reinforcement(1,.5f,30));
+  assert(learn::reinforcement(0,.5f,0)<1);
   auto start=learn::Game::start();
   auto e4=start.makeMove(legal(start,"e2e4"));
   auto sicilian=e4.makeMove(legal(e4,"c7c5"));
@@ -45,6 +48,7 @@ int main() {
   recent.observe(learn::Situation::from(sicilian,readLast("c7c5",false)));
   auto trial=learn::snapshot();
   auto stats=learn::study(trial,game,.0001f,nullptr,nullptr,nullptr,&recent);
+  assert(trial.residual.actor[0]!=0 && trial.residual.critic[0]!=0);
   assert(stats.n==8 && stats.similar==1 && stats.examplePly==2 && stats.strongest==1);
   assert(code(stats.example)==code(legal(e4,"c7c5")));
   for(int t=0;t<64;t++)recent.advance();
@@ -56,6 +60,25 @@ int main() {
   learn::Skills checkSkills;
   auto penalty=learn::study(trial,loose,.0001f,nullptr,&checkSkills);
   assert(penalty.discounted==1);
+  learn::Priorities priorities;
+  priorities.observe(start,learn::Topic::Routine,context);
+  priorities.observe(e4,learn::Topic::Material,{});
+  assert(priorities.hard.match(e4,last.move,false)==1);
+  assert(priorities.weakest()==-1);
+  for(int k=0;k<6;k++)priorities.observe(start,learn::Topic::Routine,{});
+  assert(priorities.weakest()==0);
+  learn::Duel duel;
+  duel.begin(game);
+  for(int i=0;i<260 && duel.games<2;i++)duel.step(normal,normal);
+  assert(duel.games==2 && duel.wins==duel.losses && duel.wins+duel.losses+duel.draws+duel.capped==2);
+  learn::Match match;
+  auto parent=start;
+  int repeats=0;
+  for(int i=0;i<2;i++)for(auto uci:{"g1f3","g8f6","f3g1","f6g8"}){
+    auto m=legal(parent,uci);auto next=parent.makeMove(m);
+    repeats=match.record(parent,m,next,learn::Topic::Routine);parent=next;
+  }
+  assert(repeats==3 && match.side[1].moves==4);
   learn::repertoire.observe(game);
   assert(learn::repertoire.bias(e4,legal(e4,"c7c5"),last)>0);
   assert(learn::repertoire.bias(e4,legal(e4,"e7e5"),last)==0);
@@ -78,5 +101,5 @@ int main() {
       for (int j=481;j<523;++j) transitions += row[j];
       assert(transitions && transitions == row[0]);
     }
-  std::puts("BulletDB mate, fork and 60 profile checks passed");
+  std::printf("BulletDB mate, fork and %zu profile checks passed\n",3*std::size(profiles[0]));
 }

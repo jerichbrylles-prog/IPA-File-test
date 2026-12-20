@@ -56,6 +56,7 @@ struct Last {
   bool capture = false, known = false;
   int previousPiece = 0;
   int profile = -1;
+  int pressure=-1;
   uint16_t avoidOpening = 0;
   std::span<const uint64_t> history{};
 };

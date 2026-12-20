@@ -76,9 +76,13 @@ template <class T> void readval(ifstream &f, T &t) {
 int main() {
   ifstream f("moves.dat", ios::binary), params("params", ios::binary);
   uint64_t z[781];
-  float weights[21];
+  float weights[24]{};
   readval(params, z);
-  readval(params, weights);
+  params.read(reinterpret_cast<char*>(weights), sizeof(weights));
+  const auto bytes=params.gcount();
+  if(bytes!=21*sizeof(float) && bytes!=sizeof(weights))return 1;
+  const auto dimension=bytes/sizeof(float);
+  params.clear();
   if (!params || !f)
     return 1;
   ofstream train("sample.dat", ios::binary);
@@ -110,6 +114,7 @@ int main() {
       bool capture = b.sq[m.to] != EMPTY ||
                      (pieceType(b.sq[m.from]) == 1 && m.to == b.epSquare);
       if (e[side] && clock < 3) {
+        if(id[side]>=dimension)return 5;
         float w = weights[id[side]];
         auto emit = [&](int level, uint64_t key, uint16_t move) {
           Obs o{key, move, uint8_t(level), uint8_t(bucket(e[side]) * 3 + clock),
@@ -157,8 +162,8 @@ int main() {
       return 3;
   }
   cout << "observations " << idx << endl;
-  Best<4> a(420000), b(390000);
-  Best<6> c(130000);
+  Best<4> a(510000), b(475000);
+  Best<6> c(155000);
   for (int i = 0; i < 64; i++) {
     string name = "part" + to_string(i);
     ifstream in(name, ios::binary | ios::ate);

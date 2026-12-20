@@ -120,7 +120,8 @@ static int forkValue(const Board &b, Move m) {
 // Blend the whole cohort with one stable player and their own move transitions.
 static double prior(int phase, int p, int dest, int target, bool check, const Last &last) {
   double total = 0;
-  for (int id=0;id<20;++id) {
+  constexpr int profileCount=int(std::size(profiles[0]));
+  for (int id=0;id<profileCount;++id) {
     auto &row=profiles[phase][id];
     double square = (row[1+64*p+dest]+1.)/(row[0]+384.);
     double tactic = (row[385+16*p+2*target+check]+1.)/(row[0]+96.);
@@ -131,9 +132,9 @@ static double prior(int phase, int p, int dest, int target, bool check, const La
       for (int j=0;j<6;++j) count+=hist[j];
       transition=(hist[p]+1.)*6./count;
     }
-    total += (last.profile==id ? 21. : 1.)*std::sqrt(square*tactic*transition);
+    total += ((last.profile==id ? 5. : 0.) + (id>=20 ? 2. : 1.))*std::sqrt(square*tactic*transition);
   }
-  return std::log(total/20.);
+  return std::log(total/(profileCount+std::max(0,profileCount-20)+(last.profile>=0?5.:0.)));
 }
 // Price every opposing capture, including attacks away from the moved piece.
 // Only credit a recapture if the reply is legal and doesn't simply drop its mover.
@@ -254,6 +255,13 @@ Choice Table::pick(const Board &b, Last last, double seconds, int elo,
                        m.to^(b.whiteToMove?0:56),m.promo?6:victim(b,m),check,last);
     auto estimate=model.eval(learn::encode(b,m,child,pieces,last.known?last.move.to:-1));
     score+=std::clamp(1.35*estimate.logit+1.5*(estimate.outcome-.5),-8.,8.);
+    // Small tie-break inside human-supported choices. Never change the tactical screens.
+    if(last.pressure>=0 && !ending && (evidence[0][i]>0 || evidence[2][i]>0)){
+      if(last.pressure>=42)
+        score+=.35*estimate.x[27]-.45*estimate.x[26]+.20*estimate.x[24];
+      else if(!victim(b,m))
+        score+=.25*(1.-estimate.x[15])+.20*((p==1 || p==2) && estimate.x[14]==0);
+    }
     // Levels identify the strongest supporting table, not an early exit.
     constexpr double weights[]={13.,2.6,3.,4.};
     double strongest=0;
@@ -283,8 +291,10 @@ Choice Table::pick(const Board &b, Last last, double seconds, int elo,
     else {
       score+=net<0 ? 45.*net : 12.*net;
       if (check) score+=1.6+10.*forkValue(child,m);
-      if (balance>=0 && !last.history.empty()) {
-        auto repeats=std::count(last.history.begin(),last.history.end(),child.repetitionHash());
+      // Pawn moves and captures are irreversible. Other moves clear en passant,
+      // so their ordinary hash is already canonical without generating replies.
+      if (balance>=0 && child.halfmove && !last.history.empty()) {
+        auto repeats=std::count(last.history.begin(),last.history.end(),child.hash());
         if (repeats) score-=repeats>=2 ? 240. : 9.;
       }
       if (victim(b,m)) score+=balance>1 ? 4. : 1.8;
@@ -312,7 +322,7 @@ Choice Table::pick(const Board &b, Last last, double seconds, int elo,
     // Tactical wins, forced finishes and positions outside the book retain precedence.
     bool quiet=opening && !risk && !draw && !check && !victim(b,m) && !m.promo;
     if(quiet && evidence[0][i]>0 && evidence[0][i]>=peak[0]*.015 &&
-       std::find(last.history.begin(),last.history.end(),child.repetitionHash())==last.history.end()){
+       (!child.halfmove || std::find(last.history.begin(),last.history.end(),child.hash())==last.history.end())){
       double frequency=evidence[0][i]/peak[0];
       double context=std::clamp(score-13.*frequency,-16.,16.);
       double u=(double(mix(seed^mix(code(m)))>>12)+.5)*0x1p-52;

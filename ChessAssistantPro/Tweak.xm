@@ -557,6 +557,7 @@ static Provider CAPAnalyze(MLModel *model, SEL selector, Provider input,
 }
 
 #include "BulletStudy.inc"
+#include "BulletScoreboard.inc"
 static std::mutex capRouteGate;
 static dispatch_queue_t CAPResources(){
     static dispatch_queue_t queue=dispatch_queue_create("cap.db.resources",DISPATCH_QUEUE_SERIAL);
@@ -596,7 +597,7 @@ static bullet::Choice CAPBullet(const cap::Board& b,int elo,uint64_t gen){
         last=bullet::learn::inferReply(previous,b,prior);
     }
     if(epoch!=gen || previous.hash()!=b.hash()){
-        if(!last.known){used=0;profile=static_cast<int>(arc4random_uniform(20));}
+        if(!last.known){used=0;profile=static_cast<int>(arc4random_uniform(23));}
         if(!b.halfmove)used=0;
         if(used==history.size()){
             std::move(history.begin()+1,history.end(),history.begin());
@@ -612,7 +613,9 @@ static bullet::Choice CAPBullet(const cap::Board& b,int elo,uint64_t gen){
     static Opening recent[256]{};
     auto& priorOpening=recent[bullet::mix(b.hash())%256];
     last.avoidOpening=b.fullmove<=3 && priorOpening.hash==b.hash()?priorOpening.move:0;
-    uint64_t seed=b.hash();
+    const uint64_t position=b.hash();
+    last.pressure=last.known?capStylePressure[b.whiteToMove?1:0].load():-1;
+    uint64_t seed=position;
     if(b.fullmove<=10)arc4random_buf(&seed,sizeof(seed));
     cached=bullet::select(b,last,-1,elo,{legal.items,legal.n},seed);
     if(b.fullmove<=3 && cached.level==1)priorOpening={b.hash(),bullet::code(cached.move)};
@@ -745,6 +748,9 @@ static void CAPShowDebugLog(UIView *fromView) {
         style:UIBarButtonItemStylePlain target:nil action:nil];
     logVC.navigationItem.leftBarButtonItem.primaryAction=[UIAction actionWithTitle:@"Import" image:nil identifier:nil
         handler:^(UIAction*){CAPImportStudy(weakVC);}];
+    UIBarButtonItem* player=[[UIBarButtonItem alloc] initWithTitle:@"Me" style:UIBarButtonItemStylePlain target:nil action:nil];
+    player.primaryAction=[UIAction actionWithTitle:@"Me" image:nil identifier:nil handler:^(UIAction*){CAPConfigurePlayer(weakVC);}];
+    logVC.navigationItem.leftBarButtonItems=@[logVC.navigationItem.leftBarButtonItem,player];
     logVC.navigationItem.rightBarButtonItem =
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemClose primaryAction:close];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:logVC];
@@ -929,7 +935,7 @@ __attribute__((constructor)) static void CAPStart() {
         capImage = CAPVerifiedImage();
         if (!capImage) return;
         capInAppLogEntries = [NSMutableArray new];
-        dispatch_async(dispatch_get_main_queue(), ^{ CAPObserveForeground();CAPStudyTimer(); });
+        dispatch_async(dispatch_get_main_queue(), ^{ CAPObserveForeground();CAPStudyTimer();CAPPracticeObservers(); });
         Class model = [MLModel class];
         SEL predict = @selector(predictionFromFeatures:error:);
         if (!class_getInstanceMethod(model, predict)) return;

@@ -2,11 +2,11 @@
 #include "bulletdb.hpp"
 #include <string_view>
 namespace bullet::learn {
-constexpr int N=36,H=12;
+constexpr int N=36,H=12,D=8;
 using Features=std::array<float,N>;
 struct Example {
     Features x{};
-    float h[H]{},logit=0, outcome=0;
+    float h[H]{},deep[D]{},logit=0, outcome=0;
 };
 inline Features encode(const Board& b,Move m,const Board& child,int pieces,int lastTo){
     Features x{};
@@ -31,8 +31,17 @@ inline Features encode(const Board& b,Move m,const Board& child,int pieces,int l
     x[34]=v!=0;x[35]=m.promo!=0;
     return x;
 }
+// Residual softsign layer. Zero readouts preserve the old policy before learning.
+struct Adapter {
+    float hidden[D][H]{},actor[D]{},critic[D]{};
+    constexpr Adapter(){
+        for(int i=0;i<D;i++)for(int j=0;j<H;j++)
+            hidden[i][j]=float((i*31+j*13+i*j*3)%29-14)/48.f;
+    }
+};
 struct Net {
     float w[H][N]{}, policy[H]{}, result[H]{};
+    Adapter residual{};
     void init(){
         unsigned seed=123;
         auto randWeight=[&](){seed=1664525u*seed+1013904223u;return (float(seed>>8)/16777216.f-.5f)*.48f;};
@@ -49,10 +58,21 @@ struct Net {
             e.h[i]=z/(1+std::abs(z));
             e.logit+=e.h[i]*policy[i];e.outcome+=e.h[i]*result[i];
         }
+        for(int i=0;i<D;i++){
+            float z=0;
+            for(int j=0;j<H;j++)z+=residual.hidden[i][j]*e.h[j];
+            e.deep[i]=z/(1+std::abs(z));
+            e.logit+=residual.actor[i]*e.deep[i];
+            e.outcome+=residual.critic[i]*e.deep[i];
+        }
         e.outcome=1.f/(1.f+std::exp(-e.outcome));
         return e;
     }
     bool valid()const{
+        for(int i=0;i<D;i++){
+            for(float v:residual.hidden[i])if(!(std::abs(v)<=12))return false;
+            if(!(std::abs(residual.actor[i])<=12 && std::abs(residual.critic[i])<=12))return false;
+        }
         for(int i=0;i<H;i++){
             for(float v:w[i])if(!(std::abs(v)<=12))return false;
             if(!(std::abs(policy[i])<=12 && std::abs(result[i])<=12))return false;
@@ -264,13 +284,18 @@ struct ReviewWindow {
         return strength;
     }
 };
+// Advantage-weighted regression on archived actions. Discount distant results
+// and shrink the effect of a single Bullet outcome (including time losses).
+inline float reinforcement(float outcome,float baseline,int remaining){
+    return std::clamp(std::exp(.38f*(outcome-baseline)/(1.f+.04f*remaining)),.72f,1.40f);
+}
 struct Metrics {
     double loss=0;
     int n=0,hits=0,similar=0,discounted=0,examplePly=0;
     float strongest=0;
     Move example{};
 };
-inline Metrics study(Net& model,const Game& game,float rate,Skills* stats=nullptr,const Skills* focus=nullptr,const Situation* context=nullptr,const ReviewWindow* window=nullptr){
+inline Metrics study(Net& model,const Game& game,float rate,Skills* stats=nullptr,const Skills* focus=nullptr,const Situation* context=nullptr,const ReviewWindow* window=nullptr,const ReviewWindow* hard=nullptr){
     const int weak=focus?focus->extreme(true):-1;
     Metrics metric;Board b=Game::start();int last=-1;bool took=false;
     for(int t=0;t<game.count;t++){
@@ -308,27 +333,51 @@ inline Metrics study(Net& model,const Game& game,float rate,Skills* stats=nullpt
             float emphasis=weak>=0 && (mask&(1u<<weak)) && y>=.5f?1.35f:1.f;
             // Only amplify recorded human responses, never a live prediction.
             metric.discounted+=punished;
-            if((context || window) && t>0 && y>=.5f && !punished){
+            if((context || window || hard) && t>0 && y>=.5f && !punished){
                 float similarity=window?window->match(b,game.moves[t-1],took):
-                    context->similarity(b,game.moves[t-1],took);
+                    context?context->similarity(b,game.moves[t-1],took):0.f;
+                float priority=hard?hard->match(b,game.moves[t-1],took):0.f;
+                similarity=std::max(similarity,priority);
+                if(priority>0)emphasis+=.2f*priority;
                 emphasis=std::min(1.65f,emphasis+.55f*similarity);
                 if(similarity>0)++metric.similar;
                 if(similarity>metric.strongest){
                     metric.strongest=similarity;metric.example=played;metric.examplePly=t+1;
                 }
             }
+            float baseline=0;
+            for(int k=0;k<l.n;k++)baseline+=a[k].logit/sum*a[k].outcome;
+            emphasis*=reinforcement(y,baseline,game.count-t-1);
             Net grad{};
+            for(auto& row:grad.residual.hidden)for(float& v:row)v=0;
             for(int k=0;k<l.n;k++){
                 auto& e=a[k];float err=(float(k==target)-e.logit/sum)*(punished?.25f:emphasis);
                 float outcome=k==target?.15f*delta:0.f;
+                float back[H]{};
+                for(int r=0;r<D;r++){
+                    const auto& layer=model.residual;
+                    float ds=1-std::abs(e.deep[r]);
+                    float dz=(err*layer.actor[r]+outcome*layer.critic[r])*ds*ds;
+                    grad.residual.actor[r]+=err*e.deep[r];
+                    grad.residual.critic[r]+=outcome*e.deep[r];
+                    for(int j=0;j<H;j++){
+                        grad.residual.hidden[r][j]+=dz*e.h[j];
+                        back[j]+=dz*layer.hidden[r][j];
+                    }
+                }
                 for(int i=0;i<H;i++){
                     float d=1-std::abs(e.h[i]);
-                    float dz=(err*model.policy[i]+outcome*model.result[i])*d*d;
+                    float dz=(err*model.policy[i]+outcome*model.result[i]+back[i])*d*d;
                     for(int j=0;j<N;j++)grad.w[i][j]+=dz*e.x[j];
                     grad.policy[i]+=err*e.h[i];grad.result[i]+=outcome*e.h[i];
                 }
             }
             auto step=[&](float& v,float g){v=std::clamp(v+rate*g,-12.f,12.f);};
+            for(int r=0;r<D;r++){
+                step(model.residual.actor[r],grad.residual.actor[r]);
+                step(model.residual.critic[r],grad.residual.critic[r]);
+                for(int j=0;j<H;j++)step(model.residual.hidden[r][j],grad.residual.hidden[r][j]);
+            }
             for(int i=0;i<H;i++){
                 step(model.policy[i],grad.policy[i]);step(model.result[i],grad.result[i]);
                 for(int j=0;j<N;j++)step(model.w[i][j],grad.w[i][j]);

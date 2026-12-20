@@ -5,7 +5,33 @@ Support/ChessAssistantPro under the device root or /var/jb. The code-only
 Debian package does not stage this resource. L5 is compiled into the selector.
 No separate BulletDB neural model is required.
 
-## Rebuild
+## Expanded archive
+
+The 23-player build adds Hikaru, bubeliang and Philippians46. The default
+ranking considers the public top 50 with at least 10,000 games. It uses
+rating plus five points per percentage point above a 50% game score after
+adding 100 virtual draws. This custom ranking does not adjust for opponents.
+
+To reproduce from a fresh leaderboard snapshot, use an empty output directory.
+Keep each snapshot separate. Use the original 20-player ZIP and study files
+for the other inputs. Install requests and python-chess. Run from the project
+root in the Visual Studio x64 developer shell.
+
+    python tools/bullet_archive.py ../Bullet23
+    python tools/bullet_cohort.py ../Bullet23 --base ../Bullet2500/Bullet20.zip
+    python tools/bullet_cohort.py ../Bullet23
+    python tools/bullet_archive.py ../Bullet23 --sample-from ../BulletLearn
+
+Bullet3.zip includes every returned standard Bullet game, including both sides
+of matches between selected players. The compiler removes repeated game links
+and skips invalid, nonstandard and known engine records. Study adds 640 unique
+games per player to the previous 1,936. Keep raw data outside the repository.
+Compile tests/bullet_learning.cpp with the previous base weights and run with
+the new directory and an output .inc path to export validated weights. Use the
+generated BulletProfiles.inc, BulletWeights.inc, bullet_db.bin, study.txt
+and validation.txt together. The last two use a bullet_ prefix inside the IPA.
+
+## Original archive rebuild
 
 Use Python 3.11, python-chess, NumPy, psutil and an x64 Visual Studio developer
 shell. Run the following from the project root. Copy the generated
@@ -18,7 +44,7 @@ BulletProfiles.inc to ChessAssistantPro before compiling the selector.
 ## Selection
 
 All legal moves get a cohort blend of empirical piece/destination
-and piece/capture/check frequencies in three phases. Twenty separate rows per
+and piece/capture/check frequencies in three phases. Twenty-three separate rows per
 phase come from the named players in moves.dat, including legal records with
 missing Elo. Openings cover the first 16 plies, endgames at most 12 pieces.
 L1 exact, L2 patch, L3 skeleton and L4 endgame heat add weighted evidence.
@@ -34,7 +60,7 @@ kings and restricting a lone king. These hand-written rules supplement the
 database and do not solve all tactics or endings. The live route tracks up to 128 observed positions and penalizes repeats
 when material is level or better. An unrecognized transition resets history.
 The route selects one stable player profile per observed sequence, mixing
-it equally with the cohort and weighting transitions between successive own
+it with the cohort and weighting transitions between successive own
 piece types. Standalone calls without history use cohort weights.
 Mate in two is tested against every reply. Mate in three searches checking
 lines under a shared budget, without claiming exhaustive detection.
@@ -62,7 +88,7 @@ next board change and visible arrows on a signed device.
 
 ## Human-only practice learning
 
-The app ships a small two-head neural network. Its inputs describe a legal move,
+The app ships a two-head neural network with an eight-unit residual layer. Its inputs describe a legal move,
 piece, phase, destination, attacks and last move. Its heads learn a softmax
 over legal moves and the recorded mover's eventual game score. The second
 head is observational and does not predict the causal value of an unplayed move.
@@ -74,21 +100,32 @@ Install python-chess, then run on the desktop
     python tools/bullet_human.py human.pgn human.txt --human-only
 
 Transfer human.txt to Files. Open the blue Debug Log and tap Import. The app
-accepts up to 2 MB per file and 10,000 imported records. Reopen the log to see
-progress. The converter accepts standard-start bullet PGNs with time control
+accepts up to 2 MB per file and 10,000 imported records. Scroll to the bottom of Debug Log to follow progress. The converter accepts standard-start bullet PGNs with time control
 and results and rejects known engine markers. Metadata cannot prove provenance.
 
-While Bullet DB is active, new decisions and a foreground timer request study
-on a serial utility queue. Work is coalesced and paused in low-power mode or
-under thermal pressure. The reviewer detects exposed material, immediate mate
-threats and some missed checking finishes. These signals select themes for
-review of historical human games. The app does not know who followed an arrow
-or whether a game ended on time. A terminal checkmate triggers review only
-when the host delivers the final board. No account or network access is used
-by the learner. A candidate is promoted only for lower combined policy log
-loss and outcome squared error on 64 validation games. The app saves accepted
-weights and progress locally. Pending batches can be lost on termination.
-Reusing validation games can overfit them. This gate does not measure Elo.
+While Bullet DB is active, the app journals observed boards in local app storage.
+The move log labels one- and two-ply reconstructions. Missing positions start
+a new segment. The optional Me setting recognizes visible English UIKit labels
+in a supported username/rating format. It needs the local username to disambiguate
+two players. No screen images, account credentials or API requests are used.
+Ambiguous layouts, hidden results and skipped terminal boards can leave gaps.
+Only confirmed board states produce board results. UI messages are separate.
+
+Study runs on a serial utility queue. Position signatures from material and mate
+risks get up to 64 batches of priority. Recorded actions are weighted by the
+discounted difference between actual game score and predicted score under the
+policy. The strength of this adjustment is bounded. Each trial must improve
+validation loss, respect per-skill thresholds, maintain mate-in-one count and
+avoid a losing paired policy test. Test games swap colors after an archived
+opening and stop after 128 plies. Unresolved games are logged separately.
+These tests do not measure Elo. Repeated validation can overfit.
+
+The app checkpoints training, partial validation, review context and policy
+tests locally. An upgrade from the legacy model preserves its accepted weights
+and restarts incomplete trials. Thermal pressure and Low Power Mode pause
+study. A short iOS background grant can finish up to 32 study steps. Once
+suspended or terminated the app uses no CPU. Removing the app can erase its
+local data. The app never trains on advice, inferred winners or generated moves.
 
 For the original build, convert Bullet20.zip with --sample 8000 --human-only.
 Compile tools/bullet_fit.cpp as C++20 and run it in a separate output folder
@@ -96,3 +133,32 @@ with human.txt as argument. Place BulletWeights.inc alongside BulletLearn.hpp,
 and bundle study.txt and validation.txt as bullet_study.txt and
 bullet_validation.txt. The first 6000 records fit the base model. Do not
 commit private games. The standalone .deb does not include the study files.
+
+## 23-player build measurements
+
+The leaderboard and profile numbers came from separate public API responses.
+Win/draw/loss fields differ, so the archive column counts downloaded records.
+
+| Player | Rating | Leaderboard W/D/L | Profile W/D/L | Months | Standard Bullet |
+|---|---:|---|---|---:|---:|
+| Hikaru | 3409 | 17715/1209/2623 | 17641/1208/2612 | 156 | 21343 |
+| bubeliang | 3503 | 15543/1634/8229 | 14238/1470/7648 | 107 | 24905 |
+| Philippians46 | 3405 | 17918/1282/7234 | 17162/1164/6767 | 33 | 26374 |
+
+There were 72,405 unique game URLs, of which 72,082 were new. Combined
+ingest accepted 324,189 games with 26,528,928 plies. It excluded 1,046
+setups, 338 invalid records and three with engine markers. The 32,851,624
+byte table has SHA-256
+`da0232da20ab66c69d4dbfdbf0d024ad9d26e4548ea887523a29fdae0e2a6ea2`.
+
+Desktop replay with the audit DLL at 2600 on the same 100 recorded games
+as da209d7 matched 4,048 vs 4,035 of 10,216 moves. All replies were legal.
+Recorded selector allocations fell from 827 to zero. This replay uses a fixed
+seed, no identity and no session learning. It is not a head-to-head rating test.
+Both versions solved 28/28 immediate mates and 119/119 two-move fixtures
+with tactical screening. Isolated policy mate accuracy remained 7/18.
+
+The offline fit accepted 8 of 61 batches on 3,856 human records. The 64-game
+validation loss sum fell from 10,782.4 to 10,742.9. Paired trials scored
+3 wins, 14 draws and 3 losses. These gates cannot guarantee stronger play.
+The released fresh-install model includes the accepted updates.
