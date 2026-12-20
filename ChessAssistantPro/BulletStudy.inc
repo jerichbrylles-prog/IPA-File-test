@@ -23,6 +23,8 @@ static NSArray<NSString*>* CAPStudyLines(NSURL* url){
 static NSArray<NSString*> *capGames,*capValidation;
 static NSUInteger capCursor=0,capBatch=0,capEval=0;
 static bullet::learn::Net capCandidate;
+static bullet::learn::Skills capCurrent,capBaseStats,capTrialStats;
+static NSUInteger capEpoch=0;
 static double capBaseline=0,capTrial=0;
 static void CAPStudyInit(){
     if(capGames)return;
@@ -36,6 +38,7 @@ static void CAPStudyInit(){
         std::memcpy(&capCandidate,payload.bytes,sizeof(capCandidate));
         if(capCandidate.valid()){
             bullet::learn::publish(capCandidate);
+            capEpoch=[state[@"epoch"] unsignedIntegerValue];
             capCursor=std::min([state[@"cursor"] unsignedIntegerValue],capGames.count);
         }
     }
@@ -50,21 +53,22 @@ static void CAPStudyStep(){
     CAPStudyInit();
     if(capValidation.count<64)return;
     Game game;
-    if(!capEval && capBatch<64 && capStage>=0 && capGames.count){
+    if(!capEval && capBatch<64 && capBatch%2==1 && capStage>=0 && capGames.count){
         for(int i=0;i<8;i++){
             auto row=capGames[capReviewIndex++%capGames.count];
             if(row.length && game.parse(row.UTF8String) &&
                matches(game,int(capStage),int(capPiece),capTopic)){
-                study(capCandidate,game,.0004f);++capBatch;
+                study(capCandidate,game,.00005f,nullptr,&capCurrent);++capBatch;
                 capStage=-1;return;
             }
         }
         if(capTopic==Topic::Routine)capStage=-1;
     }
-    if(!capEval && capBatch<64 && capCursor<capGames.count){
+    if(!capEval && capBatch<64 && capGames.count){
+        if(capCursor>=capGames.count){capCursor=0;++capEpoch;}
         NSString* row=capGames[capCursor++];
         if(row.length && game.parse(row.UTF8String)){
-            study(capCandidate,game,.0008f);++capBatch;
+            study(capCandidate,game,capEpoch?.000025f:.0001f,nullptr,&capCurrent);++capBatch;
         }
         return;
     }
@@ -72,15 +76,24 @@ static void CAPStudyStep(){
     if(capEval<64){
         if(!game.parse(capValidation[capEval].UTF8String))return;
         auto base=snapshot();
-        capBaseline+=study(base,game,0).loss;
-        capTrial+=study(capCandidate,game,0).loss;
+        capBaseline+=study(base,game,0,&capBaseStats).loss;
+        capTrial+=study(capCandidate,game,0,&capTrialStats).loss;
         ++capEval;return;
     }
-    bool better=capCandidate.valid() && capTrial<capBaseline;
+    bool better=capCandidate.valid() && capTrial<capBaseline && capTrialStats.safe(capBaseStats);
     if(better)publish(capCandidate);
     else capCandidate=snapshot();
+    capCurrent=better?capTrialStats:capBaseStats;
+    capTrialStats={};capBaseStats={};
+    int weak=capCurrent.extreme(true),strong=capCurrent.extreme(false);
+    if(weak>=0 && strong>=0){
+        NSMutableString* report=[NSMutableString stringWithFormat:@"[Study] human matches, focus %s, best %s",labels[weak],labels[strong]];
+        for(int i=0;i<SkillCount;i++)if(capCurrent.n[i])
+            [report appendFormat:@" %s %d/%d",labels[i],capCurrent.hits[i],capCurrent.n[i]];
+        CAPUILog(report);
+    }
     NSData* weights=[NSData dataWithBytes:&capCandidate length:sizeof(capCandidate)];
-    NSDictionary* state=@{@"weights":weights,@"cursor":@(capCursor)};
+    NSDictionary* state=@{@"weights":weights,@"cursor":@(capCursor),@"epoch":@(capEpoch)};
     BOOL saved=[state writeToURL:CAPStudyURL(@"model.plist") error:nil];
     CAPUILog([NSString stringWithFormat:@"[Study] %lu games %@ %.2f -> %.2f %@",
         (unsigned long)capBatch,better?@"accepted":@"rejected",capBaseline,capTrial,saved?@"saved":@"save failed"]);

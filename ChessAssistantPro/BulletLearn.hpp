@@ -114,8 +114,58 @@ inline bool matches(const Game& game,int stage,int piece,Topic topic){
     }
     return false;
 }
+// Overlapping labels on recorded moves only. None of this runs in live scoring.
+enum Skill {Pawn,Knight,Bishop,Rook,Queen,King,Attack,Defense,Center,Fork,Line,
+            Exposed,Trapped,Offer,Mate,Stalemate,Draw,Ending,SkillCount};
+inline constexpr const char* labels[]={"pawn","knight","bishop","rook","queen","king",
+    "attack","defense","center","fork","pin/skewer","loose","trapped","winning offer",
+    "mate","stalemate","draw","ending"};
+static_assert(std::size(labels)==SkillCount);
+inline unsigned themes(const Board& b,Move m,const Board& child,int pieces,const Move* reply,float y){
+    const bool us=b.whiteToMove;
+    const int p=pieceType(b.sq[m.from]);
+    const auto flags=child.motifs(m.to,us);
+    unsigned mask=1u<<(p-1);
+    auto tag=[&](Skill k,bool yes){if(yes)mask|=1u<<k;};
+    tag(Attack,child.inCheck()||dist(m.to,child.findKing(!us))<=2);
+    tag(Defense,b.inCheck()||(b.isAttacked(m.from,!us)&&!child.isAttacked(m.to,!us)));
+    for(int i:{27,28,35,36})
+        if(m.to==i||child.attackCount(i,us)>b.attackCount(i,us)){tag(Center,true);break;}
+    tag(Fork,flags&Board::Fork);tag(Line,flags&(Board::Pin|Board::Skewer));
+    tag(Exposed,flags&Board::Hanging);tag(Trapped,flags&Board::Trapped);
+    tag(Ending,pieces<=12);tag(Draw,y==.5f);
+    if(reply){
+        constexpr int value[]={0,1,3,3,5,9,0};
+        tag(Offer,y==1 && reply->to==m.to && value[p]>value[pieceType(b.sq[m.to])]);
+    }else{
+        List moves;child.generateInto(moves);
+        if(!moves.n)tag(child.inCheck()?Mate:Stalemate,true);
+    }
+    return mask;
+}
+struct Skills {
+    int n[SkillCount]{},hits[SkillCount]{};
+    double loss[SkillCount]{};
+    void record(unsigned mask,bool hit,double cost){
+        for(int i=0;i<SkillCount;i++)if(mask&(1u<<i)){
+            ++n[i];hits[i]+=hit;loss[i]+=cost;
+        }
+    }
+    int extreme(bool weak)const{
+        int k=-1;
+        for(int i=0;i<SkillCount;i++)if(n[i]>=16 &&
+            (k<0 || (weak?hits[i]*n[k]<hits[k]*n[i]:hits[i]*n[k]>hits[k]*n[i])))k=i;
+        return k;
+    }
+    bool safe(const Skills& base)const{
+        for(int i=0;i<SkillCount;i++)if(n[i]!=base.n[i] ||
+            (n[i]>=16 && loss[i]>base.loss[i]+.04*n[i]))return false;
+        return true;
+    }
+};
 struct Metrics {double loss=0;int n=0,hits=0;};
-inline Metrics study(Net& model,const Game& game,float rate){
+inline Metrics study(Net& model,const Game& game,float rate,Skills* stats=nullptr,const Skills* focus=nullptr){
+    const int weak=focus?focus->extreme(true):-1;
     Metrics metric;Board b=Game::start();int last=-1;
     for(int t=0;t<game.count;t++){
         Move played=game.moves[t];List l;b.generateInto(l);
@@ -132,12 +182,20 @@ inline Metrics study(Net& model,const Game& game,float rate){
         for(int k=0;k<l.n;k++){a[k].logit=std::exp(a[k].logit-peak);sum+=a[k].logit;}
         float y=b.whiteToMove?game.white:1-game.white;
         float delta=y-a[target].outcome;
-        metric.loss+=-std::log(std::max(1e-20f,a[target].logit/sum))+.1*delta*delta;
+        double cost=-std::log(std::max(1e-20f,a[target].logit/sum))+.1*delta*delta;
+        metric.loss+=cost;
+        auto child=b.makeMove(played);
+        const auto* reply=t+1<game.count?&game.moves[t+1]:nullptr;
+        unsigned mask=(stats||focus)?themes(b,played,child,pieces,reply,y):0;
+        if(stats)stats->record(mask,best==target,cost);
         ++metric.n;metric.hits+=best==target;
         if(rate>0){
+            // Reduce imitation of punished loose pieces, retain the actual outcome target.
+            bool punished=reply && reply->to==played.to && (mask&(1u<<Exposed)) && y==0;
+            float emphasis=weak>=0 && (mask&(1u<<weak)) && y>=.5f?1.35f:1.f;
             Net grad{};
             for(int k=0;k<l.n;k++){
-                auto& e=a[k];float err=float(k==target)-e.logit/sum;
+                auto& e=a[k];float err=(float(k==target)-e.logit/sum)*(punished?.25f:emphasis);
                 float outcome=k==target?.15f*delta:0.f;
                 for(int i=0;i<H;i++){
                     float d=1-std::abs(e.h[i]);
@@ -152,7 +210,7 @@ inline Metrics study(Net& model,const Game& game,float rate){
                 for(int j=0;j<N;j++)step(model.w[i][j],grad.w[i][j]);
             }
         }
-        last=played.to;b=b.makeMove(played);
+        last=played.to;b=child;
     }
     return metric;
 }
