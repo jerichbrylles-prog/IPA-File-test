@@ -15,14 +15,22 @@ def require(ok, message):
 magic, cpu, _, kind, count = struct.unpack_from("<5I", data)
 require((magic, cpu, kind) == (0xfeedfacf, 0x100000c, 6), "Expected arm64 dylib")
 offset = 32
+dependencies = []
 signature = minimum = None
 for _ in range(count):
     cmd, size = struct.unpack_from("<II", data, offset)
+    if cmd in (0xc, 0x80000018, 0x8000001f, 0x80000023):
+        name_offset, = struct.unpack_from("<I", data, offset + 8)
+        name = data[offset + name_offset:offset + size].split(b"\0", 1)[0]
+        require(name and name not in dependencies, f"Invalid or duplicate dependency {name!r}")
+        dependencies.append(name)
     if cmd == 0x32:
         minimum = struct.unpack_from("<II", data, offset + 8)
     if cmd == 0x1d:
         signature, length = struct.unpack_from("<II", data, offset + 8)
     offset += size
+if Path(sys.argv[1]).name == "Chess.dylib":
+    require(b"@loader_path/ChessHost.dylib" in dependencies, "Missing host dependency")
 require(minimum == (2, 17 << 16), "Expected iOS 17.0")
 require(signature and signature + length <= len(data), "Missing signature")
 magic, total, count = struct.unpack_from(">III", data, signature)

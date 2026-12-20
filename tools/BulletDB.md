@@ -44,7 +44,7 @@ major piece. No draw history can be inferred from a single FEN. The 500-case smo
 ## Native route for the verified host
 
 Build the normal standalone tweak or use make main-image. Never load both builds.
-The main-image build links the selector and the router into Chess.dylib. It reexports
+The main-image build links the selector and the router into Chess.dylib. It loads
 the original, byte-identical library via @loader_path/ChessHost.dylib. Keep that
 file next to the new entry library. The existing substrate framework, original
 app assets and external database are still required. A device build must
