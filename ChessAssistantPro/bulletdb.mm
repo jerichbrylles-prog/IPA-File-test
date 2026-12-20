@@ -1,5 +1,14 @@
 #include "bulletdb.hpp"
 #include <chrono>
+#include <mutex>
+#include "BulletLearn.hpp"
+namespace bullet::learn {
+#include "BulletWeights.inc"
+static std::mutex lock;
+static Net current=initial;
+Net snapshot(){std::lock_guard<std::mutex> guard(lock);return current;}
+void publish(const Net& n){if(n.valid()){std::lock_guard<std::mutex> guard(lock);current=n;}}
+}
 namespace bullet {
 bool Table::valid(size_t size) const {
   if (!h || size < 64 || size > 35000000 || std::memcmp(h->magic, "BLDB", 4) ||
@@ -170,6 +179,7 @@ Choice Table::pick(const Board &b, Last last, double seconds, int elo,
     if (m.from >= 64 || m.to >= 64 || !isColor(b.sq[m.from], b.whiteToMove) ||
         Board::moveToIndex(m, b.whiteToMove) < 0)
       return {};
+  const auto model=learn::snapshot();
   double evidence[4][256]{};
   const int time = band(seconds);
   const int mask = time == 3 ? 0 : 1 << (3 * bucket(elo) + time);
@@ -238,6 +248,8 @@ Choice Table::pick(const Board &b, Last last, double seconds, int elo,
     int p=pieceType(b.sq[m.from])-1;
     double score=prior(ending?2:b.fullmove<=8?0:1,p,
                        m.to^(b.whiteToMove?0:56),m.promo?6:victim(b,m),check,last);
+    auto estimate=model.eval(learn::encode(b,m,child,pieces,last.known?last.move.to:-1));
+    score+=std::clamp(1.35*estimate.logit+1.5*(estimate.outcome-.5),-8.,8.);
     // Levels identify the strongest supporting table, not an early exit.
     constexpr double weights[]={13.,2.6,3.,4.};
     double strongest=0;
@@ -296,6 +308,26 @@ Choice Table::pick(const Board &b, Last last, double seconds, int elo,
     if (score>best) { best=score; pick={m,level}; }
   }
   return pick;
+}
+learn::Topic learn::review(const Board& b,Move m){
+    if(m.from==m.to)return Topic::Defeat;
+    auto child=b.makeMove(m);
+    Moves replies;child.generateInto(replies);
+    if(!replies.n)return child.inCheck()?Topic::Routine:Topic::Finish;
+    int cost=danger(child,replies);
+    if(cost==100)return Topic::Defeat;
+    if(cost>gain(b,m))return Topic::Material;
+    int budget=6000;
+    if(finish(child,replies,2,budget))return Topic::Routine;
+    Moves legal;b.generateInto(legal);
+    for(auto other:legal){
+        if(budget<=0)break;
+        auto alt=b.makeMove(other);
+        if(!alt.inCheck())continue;
+        Moves moves;alt.generateInto(moves);
+        if(!moves.n||finish(alt,moves,2,budget))return Topic::Finish;
+    }
+    return Topic::Routine;
 }
 } // namespace bullet
 #ifdef __OBJC__

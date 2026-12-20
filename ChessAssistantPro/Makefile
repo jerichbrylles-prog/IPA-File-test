@@ -21,12 +21,12 @@ all: $(DYLIB)
 
 test:
 	@mkdir -p $(BUILD)
-	@set -eu; for name in board_rules engine_pipeline style_session_audit study arrow_route bullet_tactics; do \
+	@set -eu; for name in board_rules engine_pipeline style_session_audit study arrow_route bullet_tactics bullet_learning; do \
 	  $(HOST) -std=c++20 -O2 $(WARN) ../tests/$$name.cpp -o $(BUILD)/$$name; \
 	  $(BUILD)/$$name; \
 	done
 
-$(DYLIB): Tweak.xm CAPArrowRoute.hpp bulletdb.hpp BulletProfiles.inc bulletdb.mm CAPForeground.hpp CAPChessBoard.hpp CAPMaiaEngine.hpp CAPPosition.hpp CAPHumanMind.hpp CAPDecision.hpp CAPSimulation.hpp CAPOpeningBook.hpp substrate.tbd Makefile
+$(DYLIB): Tweak.xm CAPArrowRoute.hpp bulletdb.hpp BulletProfiles.inc BulletLearn.hpp BulletWeights.inc BulletStudy.inc bulletdb.mm CAPForeground.hpp CAPChessBoard.hpp CAPMaiaEngine.hpp CAPPosition.hpp CAPHumanMind.hpp CAPDecision.hpp CAPSimulation.hpp CAPOpeningBook.hpp substrate.tbd Makefile
 	@mkdir -p $(BUILD)
 ifeq ($(shell uname -s),Linux)
 	$(BIN)/clang++ --target=$(ARCHS)-apple-ios17.0 -isysroot "$(SDK)" -nostdinc++ \
@@ -35,14 +35,14 @@ ifeq ($(shell uname -s),Linux)
 	$(BIN)/clang++ --target=$(ARCHS)-apple-ios17.0 -isysroot "$(SDK)" -nostdinc++ -isystem "$(SDK)/usr/include/c++/v1" -std=c++20 $(WARN) -Oz -fvisibility=hidden -fobjc-arc -fblocks -c bulletdb.mm -o $(BUILD)/bulletdb.o
 	$(BIN)/ld64.lld -arch $(ARCHS) -dylib -dead_strip -x -platform_version ios 17.0 17.5 \
 	  -syslibroot "$(SDK)" -install_name @rpath/$(TWEAK).dylib -rpath @executable_path/Frameworks \
-	  -framework Foundation -framework UIKit -framework CoreML -framework QuartzCore \
+	  -framework Foundation -framework UIKit -framework CoreML -framework QuartzCore -framework UniformTypeIdentifiers \
 	  substrate.tbd -lc++ -lobjc -lSystem $(BUILD)/Tweak.o $(BUILD)/bulletdb.o -o $@
 	$(THEOS)/bin/ldid -S $@
 else
 	@test "$(xcrun --sdk iphoneos --show-sdk-version | cut -d. -f1)" -ge 17
 	$(IOS) -arch arm64 -miphoneos-version-min=17.0 -std=c++20 $(WARN) \
 	  -Oz -fvisibility=hidden -fobjc-arc -fblocks -dynamiclib \
-	  -framework Foundation -framework UIKit -framework CoreML -framework QuartzCore \
+	  -framework Foundation -framework UIKit -framework CoreML -framework QuartzCore -framework UniformTypeIdentifiers \
 	  -Wl,-dead_strip,-x,-install_name,@rpath/$(TWEAK).dylib,-rpath,@executable_path/Frameworks \
 	  -x objective-c++ Tweak.xm bulletdb.mm -x none substrate.tbd -o $@
 	codesign --force --sign - --timestamp=none $@
@@ -60,14 +60,14 @@ main-image: $(DYLIB) ChessHost.tbd
 ifeq ($(shell uname -s),Linux)
 	$(BIN)/ld64.lld -arch arm64 -dylib -dead_strip -x -platform_version ios 17.0 17.5 \
 	  -syslibroot "$(SDK)" -install_name @rpath/Chess.dylib -rpath @executable_path/Frameworks \
-	  -framework Foundation -framework UIKit -framework CoreML -framework QuartzCore \
+	  -framework Foundation -framework UIKit -framework CoreML -framework QuartzCore -framework UniformTypeIdentifiers \
 	  -needed_library ChessHost.tbd substrate.tbd -lc++ -lobjc -lSystem \
 	  $(BUILD)/Tweak.o $(BUILD)/bulletdb.o -o $(BUILD)/Chess.dylib
 	$(THEOS)/bin/ldid -S $(BUILD)/Chess.dylib
 else
 	$(IOS) -arch arm64 -miphoneos-version-min=17.0 -std=c++20 $(WARN) -Oz -fvisibility=hidden \
 	  -fobjc-arc -fblocks -dynamiclib -framework Foundation -framework UIKit -framework CoreML \
-	  -framework QuartzCore -Wl,-dead_strip,-x,-install_name,@rpath/Chess.dylib,-rpath,@executable_path/Frameworks \
+	  -framework QuartzCore -framework UniformTypeIdentifiers -Wl,-dead_strip,-x,-install_name,@rpath/Chess.dylib,-rpath,@executable_path/Frameworks \
 	  -x objective-c++ Tweak.xm bulletdb.mm -x none substrate.tbd -Wl,-needed_library,ChessHost.tbd -o $(BUILD)/Chess.dylib
 	codesign --force --sign - --timestamp=none $(BUILD)/Chess.dylib
 endif

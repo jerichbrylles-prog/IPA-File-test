@@ -21,6 +21,10 @@ int main() {
   auto b = Board::fromFEN("5QQQ/8/2p5/1kP1Q3/4K3/p3B3/8/8 w - - 15 61");
   assert(forcesTwo(b, "g8b3"));
   assert(!forcesTwo(b, "e4d3"));
+  assert(learn::review(b,legal(b,"e4d3"))==learn::Topic::Finish);
+  assert(learn::review(b,legal(b,"g8b3"))==learn::Topic::Routine);
+  auto hanging=Board::fromFEN("4k3/8/8/4n3/8/8/8/3QK3 w - - 0 1");
+  assert(learn::review(hanging,legal(hanging,"d1d3"))==learn::Topic::Material);
   b = Board::fromFEN("rn6/1pp3p1/3b1Npk/p6r/3P1P1Q/7P/PP3KP1/R1B1R3 w - - 0 24");
   assert(forcesTwo(b, "h4g5"));
   b = Board::fromFEN("8/8/8/8/3N1k2/1K6/8/2q5 w - - 0 1");

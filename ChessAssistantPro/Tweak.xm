@@ -554,6 +554,7 @@ static Provider CAPAnalyze(MLModel *model, SEL selector, Provider input,
     return output;
 }
 
+#include "BulletStudy.inc"
 static std::mutex capRouteGate;
 static dispatch_queue_t CAPResources(){
     static dispatch_queue_t queue=dispatch_queue_create("cap.db.resources",DISPATCH_QUEUE_SERIAL);
@@ -582,7 +583,7 @@ static bullet::Choice CAPBullet(const cap::Board& b,int elo,uint64_t gen){
         cap::Move* begin(){return items;}cap::Move* end(){return items+n;}
     } legal;
     b.generateInto(legal);
-    if(!legal.n)return {};
+    if(!legal.n){if(b.inCheck())CAPReview(b,{},gen);return {};}
     static bullet::Last last{};
     static std::array<uint64_t,128> history{};
     static size_t used=0;
@@ -611,7 +612,9 @@ static bullet::Choice CAPBullet(const cap::Board& b,int elo,uint64_t gen){
         last.profile=profile;
     }
     previous=b;epoch=gen;lastElo=elo;cached={};
-    return cached=bullet::select(b,last,-1,elo,{legal.items,legal.n},b.hash());
+    cached=bullet::select(b,last,-1,elo,{legal.items,legal.n},b.hash());
+    if(cached.level)CAPReview(b,cached.move,gen);
+    return cached;
 }
 
 static Provider CAPHookedPrediction(MLModel *model, SEL sel, Provider features, NSError **error) {
@@ -709,6 +712,10 @@ static void CAPShowDebugLog(UIView *fromView) {
     UIAction *close = [UIAction actionWithHandler:^(UIAction *) {
         [weakVC dismissViewControllerAnimated:YES completion:nil];
     }];
+    logVC.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Import"
+        style:UIBarButtonItemStylePlain target:nil action:nil];
+    logVC.navigationItem.leftBarButtonItem.primaryAction=[UIAction actionWithTitle:@"Import" image:nil identifier:nil
+        handler:^(UIAction*){CAPImportStudy(weakVC);}];
     logVC.navigationItem.rightBarButtonItem =
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemClose primaryAction:close];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:logVC];
@@ -892,7 +899,7 @@ __attribute__((constructor)) static void CAPStart() {
         capImage = CAPVerifiedImage();
         if (!capImage) return;
         capInAppLogEntries = [NSMutableArray new];
-        dispatch_async(dispatch_get_main_queue(), ^{ CAPObserveForeground(); });
+        dispatch_async(dispatch_get_main_queue(), ^{ CAPObserveForeground();CAPStudyTimer(); });
         Class model = [MLModel class];
         SEL predict = @selector(predictionFromFeatures:error:);
         if (!class_getInstanceMethod(model, predict)) return;
