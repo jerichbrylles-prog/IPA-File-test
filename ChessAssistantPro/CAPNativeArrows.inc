@@ -34,7 +34,7 @@ static void CAPDrawBlock(const void* block){
 // Both stock and Maia completions converge here. Only the direct DB path
 // below can call the original result formatter while BulletDB is active.
 static void CAPNativeResult(NSString* uci,NSArray* lines,int mate,int distance,id view,double score){
-    if(mode()!=EngineMode::BulletDB)capResult(uci,lines,mate,distance,view,score);
+    if(!capNativeReady||mode()!=EngineMode::BulletDB)capResult(uci,lines,mate,distance,view,score);
 }
 static void CAPRequestDB(NSString* fen){
     const bullet::Request r{EngineMode::BulletDB,gSearchGen.load(),++capPositionID};
@@ -110,6 +110,7 @@ static void CAPGo(const char* fen,intptr_t depth,intptr_t elo,intptr_t lines,CAP
 }
 static void CAPMaiaGo(const char* fen,intptr_t elo,intptr_t opponent,CAPPolicyReply done){
     const auto gen=gSearchGen.load();
+    if(!capNativeReady){capMaiaGo(fen,elo,opponent,done);return;}
     if(mode()==EngineMode::BulletDB){if(done)done({});return;}
     if(!done){capMaiaGo(fen,elo,opponent,nil);return;}
     capMaiaGo(fen,elo,opponent,^(CAPMaiaReply result){
@@ -130,5 +131,5 @@ static void CAPInstallNative(){
     capDBQueue=dispatch_queue_create("cap.bulletdb",DISPATCH_QUEUE_SERIAL);
     capNativeReady=CAPBind(0x5ea70,CAPDrawBlock,capPaint)&&CAPBind(0x5d7e0,CAPNativeResult,capResult)&&
         CAPBind(0x5fe10,CAPGo,capGo)&&CAPBind(0x63ef0,CAPMaiaGo,capMaiaGo)&&CAPBind(0x5bd24,CAPOnPosition,capPosition);
-    if(!capNativeReady)CAPUILog(@"[BulletDB] native routing unavailable; toggle disabled");
+    if(!capNativeReady)CAPUILog(@"[BulletDB] native routing unavailable");
 }

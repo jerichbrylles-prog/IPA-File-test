@@ -86,7 +86,7 @@ template<int Slot> struct CAPStringHook {
         const auto forward = reinterpret_cast<const char *(*)(id, SEL)>(original);
         const uintptr_t offset = caller - capImage;
         if (offset >= capTextSize || offset != 0x5d368 ||
-            mode()!=EngineMode::Maia || capInMaiaHook)
+            mode()==EngineMode::Stockfish || capInMaiaHook)
             return forward(object, sel);
         const auto bytes = forward(object, sel);
         capPending = {};
@@ -605,7 +605,7 @@ static Provider CAPHookedPrediction(MLModel *model, SEL sel, Provider features, 
     const auto requested=mode();
     if (!cap::routePrediction(caller - capImage, requested!=EngineMode::Stockfish) ||
         capInMaiaHook) return original(model, sel, features, error);
-    if(requested!=EngineMode::Maia||gSearchGen.load()!=myGen)return nil;
+    if((requested==EngineMode::BulletDB && capNativeReady)||gSearchGen.load()!=myGen)return nil;
     ++capTicket;
     const CAPSnapshot snapshot = capPending;
     capPending = {};
@@ -618,6 +618,26 @@ static Provider CAPHookedPrediction(MLModel *model, SEL sel, Provider features, 
     @autoreleasepool {
         @try {
             try {
+                if(requested==EngineMode::BulletDB){
+                    cap::Board board{};
+                    if(snapshot.generation!=myGen || !snapshot.fen[0] ||
+                       !cap::Board::tryFromFEN(snapshot.fen,board)){
+                        CAPUILog(@"[BulletDB] bridge missing current FEN");return nil;
+                    }
+                    MLMultiArray* rating=CAPArray(features,@"self_elo",@[@1],true);
+                    auto choice=CAPBullet(board,rating[0].intValue,myGen);
+                    if(!choice.level||myGen!=gSearchGen.load())return nil;
+                    cap::Prediction out{};
+                    out.moveLogits.fill(-100.f);
+                    out.moveLogits[cap::Board::moveToIndex(choice.move,board.whiteToMove)]=0;
+                    auto desc=model.modelDescription.outputDescriptionsByName;
+                    Provider result=CAPOutput(out,desc[@"move_logits"].multiArrayConstraint.dataType,
+                        desc[@"value_logits"].multiArrayConstraint.dataType);
+                    if(myGen!=gSearchGen.load()||mode()!=EngineMode::BulletDB)return nil;
+                    choice.move.toUCI();
+                    CAPUILog([NSString stringWithFormat:@"[BulletDB] bridge L%d %s",choice.level,choice.move.uci]);
+                    return result;
+                }
                 Provider output = CAPAnalyze(model, sel, features, snapshot, fallback);
                 if(myGen!=gSearchGen.load())return nil;
                 if (output) return output;
@@ -732,7 +752,7 @@ static void CAPTransition(EngineMode next){
 static void CAPRefreshToggle(){
     NSUserDefaults* d=NSUserDefaults.standardUserDefaults;
     const bool host=[d boolForKey:@"ChessAssist_UseMaia"];
-    const auto next=bullet::resolve([d boolForKey:@"CAPBulletDB"],host,capNativeReady);
+    const auto next=bullet::resolve([d boolForKey:@"CAPBulletDB"],host,capNativeReady||host);
     if(next!=mode())CAPTransition(next);
 }
 static void CAPSwitchMaia(id panel,SEL sel,UISwitch* sw){
@@ -752,45 +772,62 @@ static UISwitch* CAPFindMaia(UIView* v,id panel){
     return nil;
 }
 static void CAPAddBullet(id panel){
-    if(!capNativeReady||!capMaiaSwitch||![panel isKindOfClass:UIView.class])return;
+    if(![panel isKindOfClass:UIView.class])return;
     UISwitch* maia=CAPFindMaia(panel,panel);
-    if(!maia)return;
     UISwitch* old=objc_getAssociatedObject(panel,&capBulletKey);
     if(mode()==EngineMode::BulletDB)maia.on=NO;
-    if([old isDescendantOfView:panel]){old.on=mode()==EngineMode::BulletDB;return;}
-    UIView* row=maia;
-    while(row.superview&&![row.superview isKindOfClass:UIStackView.class])row=row.superview;
-    UIStackView* stack=(UIStackView*)row.superview;
-    while(stack&&stack.axis!=UILayoutConstraintAxisVertical){
-        row=stack;
-        while(row.superview&&![row.superview isKindOfClass:UIStackView.class])row=row.superview;
-        stack=(UIStackView*)row.superview;
+    if([old isDescendantOfView:panel]){
+        if(old.enabled || !maia || !capMaiaSwitch){
+            old.on=old.enabled && mode()==EngineMode::BulletDB;
+            return;
+        }
+        [old.superview removeFromSuperview];
     }
-    if(!stack)return;
+    UIView* row=CAPFindPauseButton(panel);
+    UIStackView* stack=nil;
+    while(row.superview){
+        UIView* parent=row.superview;
+        if([parent isKindOfClass:UIStackView.class]){
+            UIStackView* candidate=(UIStackView*)parent;
+            if(candidate.axis==UILayoutConstraintAxisVertical &&
+               [candidate.arrangedSubviews containsObject:row]){
+                stack=candidate;break;
+            }
+        }
+        row=parent;
+    }
+    if(!stack){CAPUILog(@"[BulletDB] Pause stack missing");return;}
     NSUInteger pos=[stack.arrangedSubviews indexOfObject:row];
-    if(pos==NSNotFound)return;
-    UILabel* label=[UILabel new];label.text=@"Bullet DB (Pure Database)";
-    label.textColor=UIColor.labelColor;label.adjustsFontSizeToFitWidth=YES;
-    UISwitch* db=[UISwitch new];db.on=mode()==EngineMode::BulletDB;
+    NSString* reason=!capPrediction ? @"Prediction bridge unavailable" :
+        !capMaiaSwitch ? @"Maia handler unavailable" : !maia ? @"Maia switch missing" : nil;
+    UILabel* label=[UILabel new];
+    label.text=reason ? [@"Bullet DB - " stringByAppendingString:reason] : @"Bullet DB (Pure Database)";
+    label.textColor=UIColor.whiteColor;label.adjustsFontSizeToFitWidth=YES;
+    if(reason)CAPUILog([@"[BulletDB] " stringByAppendingString:reason]);
+    UISwitch* db=[UISwitch new];db.enabled=!reason;
+    db.on=db.enabled && mode()==EngineMode::BulletDB;
+    db.accessibilityLabel=@"Bullet DB";
     __weak id weakPanel=panel;__weak UISwitch* native=maia;
     [db addAction:[UIAction actionWithHandler:^(UIAction* action){
         UISwitch* sender=(UISwitch*)action.sender;
         id owner=weakPanel;if(!owner)return;
         if(sender.on&&!bullet::openDB()){
-            sender.on=NO;CAPUILog(@"Bullet DB missing or invalid");return;
+            sender.on=NO;label.text=@"Bullet DB - missing or invalid database";CAPUILog(label.text);return;
         }
         if(!native){sender.on=NO;return;}
         native.on=NO;
         [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"CAPBulletDB"];
         CAPTransition(sender.on?EngineMode::BulletDB:EngineMode::Stockfish);
-        // Always send the OFF Maia switch. BulletDB owns the FEN path directly.
-        reinterpret_cast<void(*)(id,SEL,id)>(capMaiaSwitch)(owner,sel_registerName("swMaia:"),native);
+        // On devices without native hooks, ask the host for its prediction
+        // transport. CAPHookedPrediction supplies only the database move.
+        reinterpret_cast<void(*)(id,SEL,id)>(capMaiaSwitch)(owner,sel_registerName("swMaia:"),capNativeReady?native:sender);
+        native.on=NO;
         CAPRefreshToggle();
         CAPRefreshBoard();
     }] forControlEvents:UIControlEventValueChanged];
     UIStackView* line=[[UIStackView alloc] initWithArrangedSubviews:@[label,db]];
     line.spacing=8;line.alignment=UIStackViewAlignmentCenter;
-    [stack insertArrangedSubview:line atIndex:pos+1];
+    [stack insertArrangedSubview:line atIndex:pos];
     objc_setAssociatedObject(panel,&capBulletKey,db,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 static IMP capBuild, capPopulate;
@@ -812,6 +849,7 @@ __attribute__((constructor)) static void CAPStart() {
         capInAppLogEntries = [NSMutableArray new];
         dispatch_async(dispatch_get_main_queue(), ^{ CAPObserveForeground(); });
         CAPInstallNative();
+        if(!capNativeReady)CAPUILog(@"[BulletDB] using prediction bridge");
         CAPRefreshToggle();
         [NSNotificationCenter.defaultCenter addObserverForName:NSUserDefaultsDidChangeNotification
             object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *) { CAPRefreshToggle(); }];
