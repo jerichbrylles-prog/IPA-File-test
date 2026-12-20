@@ -246,8 +246,29 @@ struct Situation {
         return pawns==skeleton(b)?.65f:.2f;
     }
 };
-struct Metrics {double loss=0;int n=0,hits=0;};
-inline Metrics study(Net& model,const Game& game,float rate,Skills* stats=nullptr,const Skills* focus=nullptr,const Situation* context=nullptr){
+// Utility-queue only. Retain a bounded window of situations, never live labels.
+struct ReviewWindow {
+    Situation entries[16]{};
+    int age[16]{},next=0;
+    void observe(Situation s){
+        if(!s.piece)return;
+        entries[next]=s;age[next]=64;next=(next+1)%16;
+    }
+    void advance(){for(int& n:age)if(n>0)--n;}
+    float match(const Board& b,Move previous,bool took)const{
+        float strength=0;
+        for(int i=0;i<16;i++)if(age[i])
+            strength=std::max(strength,entries[i].similarity(b,previous,took));
+        return strength;
+    }
+};
+struct Metrics {
+    double loss=0;
+    int n=0,hits=0,similar=0,discounted=0,examplePly=0;
+    float strongest=0;
+    Move example{};
+};
+inline Metrics study(Net& model,const Game& game,float rate,Skills* stats=nullptr,const Skills* focus=nullptr,const Situation* context=nullptr,const ReviewWindow* window=nullptr){
     const int weak=focus?focus->extreme(true):-1;
     Metrics metric;Board b=Game::start();int last=-1;bool took=false;
     for(int t=0;t<game.count;t++){
@@ -277,8 +298,16 @@ inline Metrics study(Net& model,const Game& game,float rate,Skills* stats=nullpt
             bool punished=reply && reply->to==played.to && (mask&(1u<<Exposed)) && y==0;
             float emphasis=weak>=0 && (mask&(1u<<weak)) && y>=.5f?1.35f:1.f;
             // Only amplify recorded human responses, never a live prediction.
-            if(context && t>0 && y>=.5f && !punished)
-                emphasis=std::min(1.65f,emphasis+.55f*context->similarity(b,game.moves[t-1],took));
+            metric.discounted+=punished;
+            if((context || window) && t>0 && y>=.5f && !punished){
+                float similarity=window?window->match(b,game.moves[t-1],took):
+                    context->similarity(b,game.moves[t-1],took);
+                emphasis=std::min(1.65f,emphasis+.55f*similarity);
+                if(similarity>0)++metric.similar;
+                if(similarity>metric.strongest){
+                    metric.strongest=similarity;metric.example=played;metric.examplePly=t+1;
+                }
+            }
             Net grad{};
             for(int k=0;k<l.n;k++){
                 auto& e=a[k];float err=(float(k==target)-e.logit/sum)*(punished?.25f:emphasis);

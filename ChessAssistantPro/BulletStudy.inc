@@ -46,13 +46,30 @@ static void CAPStudyInit(){
     CAPUILog([NSString stringWithFormat:@"[Study] human archive cursor %lu",(unsigned long)capCursor]);
 }
 static NSUInteger capReviewIndex=0;
-static bullet::learn::Situation capSituation;
-static unsigned capRemaining=0;
+static bullet::learn::ReviewWindow capWindow;
 static uint64_t capSituationGen=0;
-static const bullet::learn::Situation* CAPStudyContext(){
-    if(!capRemaining || capSituationGen!=gSearchGen.load())return nullptr;
-    --capRemaining;
-    return &capSituation;
+static void CAPTrainRecord(const bullet::learn::Game& game,float rate){
+    using namespace bullet::learn;
+    if(capSituationGen!=gSearchGen.load())capWindow={};
+    auto m=study(capCandidate,game,rate,nullptr,&capCurrent,nullptr,&capWindow);
+    capWindow.advance();
+    ++capBatch;
+    if(!m.n || !capCandidate.valid()){
+        capCandidate=snapshot();capBatch=0;
+        CAPUILog(@"[Study] Discarded invalid training batch.");
+        return;
+    }
+    NSMutableString* line=[NSMutableString stringWithFormat:
+        @"[Study] I replayed %d human moves. Predicted %d correctly. Training %lu/64.",
+        m.n,m.hits,(unsigned long)capBatch];
+    if(m.similar){
+        m.example.toUCI();
+        [line appendFormat:@" I emphasized %d replies. Archive ply %d played %s (%@).",
+            m.similar,m.examplePly,m.example.uci,m.strongest==1?@"same position":
+                m.strongest>.5f?@"similar pawn structure":@"similar move context"];
+    }
+    if(m.discounted)[line appendFormat:@" Reduced weight on %d loose pieces captured next.",m.discounted];
+    CAPUILog(line);
 }
 static NSInteger capStage=-1,capPiece=0;
 static bullet::learn::Topic capTopic=bullet::learn::Topic::Routine;
@@ -74,7 +91,7 @@ static void CAPStudyStep(){
             auto row=capGames[capReviewIndex++%capGames.count];
             if(row.length && game.parse(row.UTF8String) &&
                matches(game,int(capStage),int(capPiece),capTopic)){
-                study(capCandidate,game,.00005f,nullptr,&capCurrent,CAPStudyContext());++capBatch;
+                CAPTrainRecord(game,.00005f);
                 capStage=-1;return;
             }
         }
@@ -84,7 +101,7 @@ static void CAPStudyStep(){
         if(capCursor>=capGames.count){capCursor=0;++capEpoch;}
         NSString* row=capGames[capCursor++];
         if(row.length && game.parse(row.UTF8String)){
-            study(capCandidate,game,capEpoch?.000025f:.0001f,nullptr,&capCurrent,CAPStudyContext());++capBatch;
+            CAPTrainRecord(game,capEpoch?.000025f:.0001f);
         }
         return;
     }
@@ -94,9 +111,16 @@ static void CAPStudyStep(){
         auto base=snapshot();
         capBaseline+=study(base,game,0,&capBaseStats).loss;
         capTrial+=study(capCandidate,game,0,&capTrialStats).loss;
-        ++capEval;return;
+        ++capEval;
+        if(capEval==1 || capEval%4==0)CAPUILog([NSString stringWithFormat:
+            @"[Study] I checked %lu/64 validation games. Loss %.2f current, %.2f trial. Lower is better.",
+            (unsigned long)capEval,capBaseline,capTrial]);
+        return;
     }
     bool better=capCandidate.valid() && capTrial<capBaseline && capTrialStats.safe(capBaseStats);
+    if(!better)CAPUILog(!capCandidate.valid()?@"[Study] Invalid weights.":
+        capTrial>=capBaseline?@"[Study] Prediction loss did not improve. Keeping current model.":
+        @"[Study] A skill regressed beyond tolerance. Keeping current model.");
     if(better)publish(capCandidate);
     else capCandidate=snapshot();
     capCurrent=better?capTrialStats:capBaseStats;
@@ -120,9 +144,16 @@ static void CAPStudySchedule(){
     if(mode()!=EngineMode::BulletDB || pending.exchange(true))return;
     dispatch_async(CAPStudyQueue(),^{
         @autoreleasepool {
-            if(mode()==EngineMode::BulletDB && capForeground.permits(capForeground.snapshot()) &&
-               NSProcessInfo.processInfo.thermalState<NSProcessInfoThermalStateSerious &&
-               !NSProcessInfo.processInfo.lowPowerModeEnabled)CAPStudyStep();
+            static int previous=-1;
+            int state=mode()!=EngineMode::BulletDB || !capForeground.permits(capForeground.snapshot())?1:
+                NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious?2:
+                NSProcessInfo.processInfo.lowPowerModeEnabled?3:0;
+            if(state!=previous){
+                previous=state;
+                CAPUILog(state==1?@"[Study] Paused while inactive.":state==2?@"[Study] Paused for temperature.":
+                    state==3?@"[Study] Paused for Low Power Mode.":@"[Study] Human archive study active.");
+            }
+            if(!state)CAPStudyStep();
             pending.store(false);
         }
     });
@@ -138,9 +169,9 @@ static void CAPReview(cap::Board board,cap::Move move,uint64_t gen,bullet::Last 
                capForeground.permits(capForeground.snapshot()) &&
                NSProcessInfo.processInfo.thermalState<NSProcessInfoThermalStateSerious &&
                !NSProcessInfo.processInfo.lowPowerModeEnabled){
-                capSituation=Situation::from(board,observed);
+                if(capSituationGen!=gen)capWindow={};
                 capSituationGen=gen;
-                capRemaining=capSituation.piece?64:0;
+                capWindow.observe(Situation::from(board,observed));
                 auto topic=review(board,move);
                 if(topic!=Topic::Routine || capStage<0){
                     capTopic=topic;capStage=phase(board);capPiece=cap::pieceType(board.sq[move.from]);

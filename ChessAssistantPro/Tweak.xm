@@ -25,10 +25,12 @@ static std::atomic<uint64_t> gSearchGen{1};
 static thread_local bool capInMaiaHook = false;
 static NSMutableArray<NSString *> *capInAppLogEntries;
 
+static uint64_t capLogRevision=0;
 static void CAPUILog(NSString *line) {
     @synchronized (capInAppLogEntries) {
         if (capInAppLogEntries.count >= 200) [capInAppLogEntries removeObjectAtIndex:0];
         [capInAppLogEntries addObject:line];
+        ++capLogRevision;
     }
 }
 
@@ -685,12 +687,37 @@ static Provider CAPHookedPrediction(MLModel *model, SEL sel, Provider features, 
 
 static char kCAPDebugLogBtnKey;
 
+// One pending refresh, no retained viewer. Leave the text still while reading older lines.
+static void CAPFollowLog(UITextView* viewer,uint64_t revision){
+    __weak UITextView* weakViewer=viewer;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),dispatch_get_main_queue(),^{
+        UITextView* tv=weakViewer;
+        if(!tv.window)return;
+        uint64_t next=revision;
+        if(!tv.tracking && !tv.decelerating && !tv.selectedRange.length &&
+           tv.contentOffset.y+tv.bounds.size.height>=tv.contentSize.height+tv.adjustedContentInset.bottom-40){
+            NSArray<NSString*>* entries=nil;
+            @synchronized(capInAppLogEntries){
+                next=capLogRevision;
+                if(next!=revision)entries=[capInAppLogEntries copy];
+            }
+            if(entries){
+                NSString* text=[entries componentsJoinedByString:@"\n"];
+                tv.text=text;
+                if(text.length)[tv scrollRangeToVisible:NSMakeRange(text.length-1,1)];
+            }
+        }
+        CAPFollowLog(tv,next);
+    });
+}
 static void CAPShowDebugLog(UIView *fromView) {
     UIViewController *presenter = fromView.window.rootViewController;
     while (presenter.presentedViewController) presenter = presenter.presentedViewController;
     if (!presenter || presenter.isBeingDismissed) return;
     NSString *text;
+    uint64_t revision;
     @synchronized(capInAppLogEntries) {
+        revision=capLogRevision;
         text = capInAppLogEntries.count > 0
             ? [capInAppLogEntries componentsJoinedByString:@"\n"]
             : @"(no log entries yet)";
@@ -723,6 +750,7 @@ static void CAPShowDebugLog(UIView *fromView) {
     nav.modalPresentationStyle = UIModalPresentationPageSheet;
     [presenter presentViewController:nav animated:YES completion:^{
         if (tv.text.length) [tv scrollRangeToVisible:NSMakeRange(tv.text.length - 1, 1)];
+        CAPFollowLog(tv,revision);
     }];
 }
 
