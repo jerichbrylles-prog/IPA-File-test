@@ -50,18 +50,12 @@ file next to the new entry library. The existing substrate framework, original
 app assets and external database are still required. A device build must
 sign all nested code consistently.
 
-With BulletDB enabled the FEN entry at 0x5bd24 is handled before the host
-can enter its normal engine dispatcher. The database worker posts one legal UCI
-to the native result formatter at 0x5d7e0. Neutral score and an empty secondary
-line list avoid inventing an evaluation or an additional variation. The draw block
-at 0x5ea70 accepts only the tagged primary move for the active request. The native
-clear routine is at 0x53454. The last observed FEN is reused on toggle changes.
-The two native Go entry points reject new searches during database mode. Pending
-native work can finish but stale search callbacks receive an empty result.
-Clock information is absent at this entry, so unknown-clock mode applies.
+Use the Objective-C prediction bridge exclusively. Never attempt a native
+function patch at launch. A failed attempt can leave a signed host page
+non-executable even if execution later falls back to the bridge.
 
-The matching host UUID, instruction checks, substrate native hooks, UIKit settings
-layout, host drawing block layout and active board view are required. Verify on
-an iPhone before relying on these paths. Test rapid mode changes during analysis,
-a flipped board, a promotion, a terminal position, a background transition and
-missing resources. A submitted log line records a handoff, not visible pixels.
+BulletDB enables the host prediction transport and supplies the selected
+move through the model output interface. The host owns drawing, clearing
+and refresh timing. The generation check applies before returning a prediction.
+It cannot cancel already queued native drawing. Verify launch, toggles, the
+next board change and visible arrows on a signed device.

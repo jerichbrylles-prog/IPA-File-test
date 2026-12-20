@@ -597,7 +597,7 @@ static bullet::Choice CAPBullet(const cap::Board& b,int elo,uint64_t gen){
     previous=b;epoch=gen;
     return bullet::select(b,last,-1,elo,{legal.items,legal.n},b.hash());
 }
-#include "CAPNativeArrows.inc"
+
 static Provider CAPHookedPrediction(MLModel *model, SEL sel, Provider features, NSError **error) {
     const auto caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     const auto original = reinterpret_cast<Predict>(capPrediction);
@@ -605,7 +605,7 @@ static Provider CAPHookedPrediction(MLModel *model, SEL sel, Provider features, 
     const auto requested=mode();
     if (!cap::routePrediction(caller - capImage, requested!=EngineMode::Stockfish) ||
         capInMaiaHook) return original(model, sel, features, error);
-    if((requested==EngineMode::BulletDB && capNativeReady)||gSearchGen.load()!=myGen)return nil;
+    if(gSearchGen.load()!=myGen)return nil;
     ++capTicket;
     const CAPSnapshot snapshot = capPending;
     capPending = {};
@@ -752,7 +752,7 @@ static void CAPTransition(EngineMode next){
 static void CAPRefreshToggle(){
     NSUserDefaults* d=NSUserDefaults.standardUserDefaults;
     const bool host=[d boolForKey:@"ChessAssist_UseMaia"];
-    const auto next=bullet::resolve([d boolForKey:@"CAPBulletDB"],host,capNativeReady||host);
+    const auto next=bullet::resolve([d boolForKey:@"CAPBulletDB"],host,capPrediction!=nullptr);
     if(next!=mode())CAPTransition(next);
 }
 static void CAPSwitchMaia(id panel,SEL sel,UISwitch* sw){
@@ -762,7 +762,6 @@ static void CAPSwitchMaia(id panel,SEL sel,UISwitch* sw){
     CAPTransition(sw.on?EngineMode::Maia:EngineMode::Stockfish);
     reinterpret_cast<void(*)(id,SEL,id)>(capMaiaSwitch)(panel,sel,sw);
     CAPRefreshToggle();
-    CAPRefreshBoard();
 }
 static UISwitch* CAPFindMaia(UIView* v,id panel){
     if([v isKindOfClass:UISwitch.class]&&
@@ -818,12 +817,11 @@ static void CAPAddBullet(id panel){
         native.on=NO;
         [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"CAPBulletDB"];
         CAPTransition(sender.on?EngineMode::BulletDB:EngineMode::Stockfish);
-        // On devices without native hooks, ask the host for its prediction
+        // Ask the host for its prediction
         // transport. CAPHookedPrediction supplies only the database move.
-        reinterpret_cast<void(*)(id,SEL,id)>(capMaiaSwitch)(owner,sel_registerName("swMaia:"),capNativeReady?native:sender);
+        reinterpret_cast<void(*)(id,SEL,id)>(capMaiaSwitch)(owner,sel_registerName("swMaia:"),sender);
         native.on=NO;
         CAPRefreshToggle();
-        CAPRefreshBoard();
     }] forControlEvents:UIControlEventValueChanged];
     UIStackView* line=[[UIStackView alloc] initWithArrangedSubviews:@[label,db]];
     line.spacing=8;line.alignment=UIStackViewAlignmentCenter;
@@ -841,18 +839,13 @@ static void CAPPopulatePanel(id panel, SEL sel) {
 }
 
 // Explicit initialization for every message hook, including the debug UI.
-// Install native routing only on the verified host.
+// Use only Objective-C dispatch on the verified host.
 __attribute__((constructor)) static void CAPStart() {
     @autoreleasepool {
         capImage = CAPVerifiedImage();
         if (!capImage) return;
         capInAppLogEntries = [NSMutableArray new];
         dispatch_async(dispatch_get_main_queue(), ^{ CAPObserveForeground(); });
-        CAPInstallNative();
-        if(!capNativeReady)CAPUILog(@"[BulletDB] using prediction bridge");
-        CAPRefreshToggle();
-        [NSNotificationCenter.defaultCenter addObserverForName:NSUserDefaultsDidChangeNotification
-            object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *) { CAPRefreshToggle(); }];
         Class model = [MLModel class];
         SEL predict = @selector(predictionFromFeatures:error:);
         if (!class_getInstanceMethod(model, predict)) return;
@@ -861,6 +854,10 @@ __attribute__((constructor)) static void CAPStart() {
             MSHookMessageEx(object_getClass(model),factory,reinterpret_cast<IMP>(CAPLoad),&capFactory);
         CAPInstallCapture();
         MSHookMessageEx(model, predict, reinterpret_cast<IMP>(CAPHookedPrediction), &capPrediction);
+        CAPUILog(@"[BulletDB] using prediction bridge");
+        CAPRefreshToggle();
+        [NSNotificationCenter.defaultCenter addObserverForName:NSUserDefaultsDidChangeNotification
+            object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *) { CAPRefreshToggle(); }];
         Class panel = objc_getClass("CHSettingsPanel");
         SEL sw=sel_registerName("swMaia:");
         if(panel&&class_getInstanceMethod(panel,sw))

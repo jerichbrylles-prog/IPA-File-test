@@ -14,6 +14,7 @@ def require(ok, message):
 
 magic, cpu, _, kind, count = struct.unpack_from("<5I", data)
 require((magic, cpu, kind) == (0xfeedfacf, 0x100000c, 6), "Expected arm64 dylib")
+require(b"_MSHookFunction" not in data, "Native text patching is unsafe on signed hosts")
 offset = 32
 dependencies = []
 signature = minimum = None
