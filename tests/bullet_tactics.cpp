@@ -29,6 +29,14 @@ int main() {
   learn::Game game;
   assert(game.parse("B e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6"));
   auto last=readLast("e2e4",false);
+  auto context=learn::Situation::from(e4,last);
+  assert(context.similarity(e4,last.move,false)==1);
+  assert(context.similarity(sicilian,last.move,false)==0);
+  assert(learn::Situation::from(e4,{}).piece==0);
+  auto normal=learn::snapshot(),focused=normal;
+  learn::study(normal,game,.0001f);
+  learn::study(focused,game,.0001f,nullptr,nullptr,&context);
+  assert(focused.valid() && normal.policy[0]!=focused.policy[0]);
   learn::repertoire.observe(game);
   assert(learn::repertoire.bias(e4,legal(e4,"c7c5"),last)>0);
   assert(learn::repertoire.bias(e4,legal(e4,"e7e5"),last)==0);

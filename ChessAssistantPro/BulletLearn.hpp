@@ -229,10 +229,27 @@ struct Skills {
         return true;
     }
 };
+// Short-lived situation signature. Only observed context, never a move label.
+struct Situation {
+    uint64_t position=0,pawns=0;
+    int stage=0,piece=0,dest=0;
+    bool white=false,check=false,capture=false;
+    static Situation from(const Board& b,Last last){
+        if(!last.known || last.move.to>=64 || !isColor(b.sq[last.move.to],!b.whiteToMove))return {};
+        return {b.hash(),skeleton(b),phase(b),pieceType(b.sq[last.move.to]),last.move.to,
+                b.whiteToMove,b.inCheck(),last.capture};
+    }
+    float similarity(const Board& b,Move previous,bool took)const{
+        if(!piece || white!=b.whiteToMove || dest!=previous.to ||
+           piece!=pieceType(b.sq[dest]) || capture!=took || check!=b.inCheck() || stage!=phase(b))return 0;
+        if(position==b.hash())return 1;
+        return pawns==skeleton(b)?.65f:.2f;
+    }
+};
 struct Metrics {double loss=0;int n=0,hits=0;};
-inline Metrics study(Net& model,const Game& game,float rate,Skills* stats=nullptr,const Skills* focus=nullptr){
+inline Metrics study(Net& model,const Game& game,float rate,Skills* stats=nullptr,const Skills* focus=nullptr,const Situation* context=nullptr){
     const int weak=focus?focus->extreme(true):-1;
-    Metrics metric;Board b=Game::start();int last=-1;
+    Metrics metric;Board b=Game::start();int last=-1;bool took=false;
     for(int t=0;t<game.count;t++){
         Move played=game.moves[t];List l;b.generateInto(l);
         Example a[256];int target=-1,best=0;
@@ -259,6 +276,9 @@ inline Metrics study(Net& model,const Game& game,float rate,Skills* stats=nullpt
             // Reduce imitation of punished loose pieces, retain the actual outcome target.
             bool punished=reply && reply->to==played.to && (mask&(1u<<Exposed)) && y==0;
             float emphasis=weak>=0 && (mask&(1u<<weak)) && y>=.5f?1.35f:1.f;
+            // Only amplify recorded human responses, never a live prediction.
+            if(context && t>0 && y>=.5f && !punished)
+                emphasis=std::min(1.65f,emphasis+.55f*context->similarity(b,game.moves[t-1],took));
             Net grad{};
             for(int k=0;k<l.n;k++){
                 auto& e=a[k];float err=(float(k==target)-e.logit/sum)*(punished?.25f:emphasis);
@@ -276,6 +296,7 @@ inline Metrics study(Net& model,const Game& game,float rate,Skills* stats=nullpt
                 for(int j=0;j<N;j++)step(model.w[i][j],grad.w[i][j]);
             }
         }
+        took=b.sq[played.to]!=EMPTY || (pieceType(b.sq[played.from])==1 && played.to==b.epSquare);
         last=played.to;b=child;
     }
     return metric;

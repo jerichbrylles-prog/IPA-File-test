@@ -46,6 +46,14 @@ static void CAPStudyInit(){
     CAPUILog([NSString stringWithFormat:@"[Study] human archive cursor %lu",(unsigned long)capCursor]);
 }
 static NSUInteger capReviewIndex=0;
+static bullet::learn::Situation capSituation;
+static unsigned capRemaining=0;
+static uint64_t capSituationGen=0;
+static const bullet::learn::Situation* CAPStudyContext(){
+    if(!capRemaining || capSituationGen!=gSearchGen.load())return nullptr;
+    --capRemaining;
+    return &capSituation;
+}
 static NSInteger capStage=-1,capPiece=0;
 static bullet::learn::Topic capTopic=bullet::learn::Topic::Routine;
 static void CAPStudyStep(){
@@ -66,7 +74,7 @@ static void CAPStudyStep(){
             auto row=capGames[capReviewIndex++%capGames.count];
             if(row.length && game.parse(row.UTF8String) &&
                matches(game,int(capStage),int(capPiece),capTopic)){
-                study(capCandidate,game,.00005f,nullptr,&capCurrent);++capBatch;
+                study(capCandidate,game,.00005f,nullptr,&capCurrent,CAPStudyContext());++capBatch;
                 capStage=-1;return;
             }
         }
@@ -76,7 +84,7 @@ static void CAPStudyStep(){
         if(capCursor>=capGames.count){capCursor=0;++capEpoch;}
         NSString* row=capGames[capCursor++];
         if(row.length && game.parse(row.UTF8String)){
-            study(capCandidate,game,capEpoch?.000025f:.0001f,nullptr,&capCurrent);++capBatch;
+            study(capCandidate,game,capEpoch?.000025f:.0001f,nullptr,&capCurrent,CAPStudyContext());++capBatch;
         }
         return;
     }
@@ -119,8 +127,9 @@ static void CAPStudySchedule(){
         }
     });
 }
-static void CAPReview(cap::Board board,cap::Move move,uint64_t gen){
+static void CAPReview(cap::Board board,cap::Move move,uint64_t gen,bullet::Last observed={}){
     using namespace bullet::learn;
+    observed.history={};
     static std::atomic<bool> queued{false};
     if(queued.exchange(true))return;
     dispatch_async(CAPStudyQueue(),^{
@@ -129,6 +138,9 @@ static void CAPReview(cap::Board board,cap::Move move,uint64_t gen){
                capForeground.permits(capForeground.snapshot()) &&
                NSProcessInfo.processInfo.thermalState<NSProcessInfoThermalStateSerious &&
                !NSProcessInfo.processInfo.lowPowerModeEnabled){
+                capSituation=Situation::from(board,observed);
+                capSituationGen=gen;
+                capRemaining=capSituation.piece?64:0;
                 auto topic=review(board,move);
                 if(topic!=Topic::Routine || capStage<0){
                     capTopic=topic;capStage=phase(board);capPiece=cap::pieceType(board.sq[move.from]);

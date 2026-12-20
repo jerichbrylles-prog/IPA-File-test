@@ -614,7 +614,7 @@ static bullet::Choice CAPBullet(const cap::Board& b,int elo,uint64_t gen){
     if(b.fullmove<=10)arc4random_buf(&seed,sizeof(seed));
     cached=bullet::select(b,last,-1,elo,{legal.items,legal.n},seed);
     if(b.fullmove<=3 && cached.level==1)priorOpening={b.hash(),bullet::code(cached.move)};
-    if(cached.level)CAPReview(b,cached.move,gen);
+    if(cached.level)CAPReview(b,cached.move,gen,last);
     return cached;
 }
 
