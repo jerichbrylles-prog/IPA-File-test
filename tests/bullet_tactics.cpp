@@ -97,6 +97,23 @@ int main() {
   assert(forkValue(b.makeMove(m),m) == 6);
   auto fork=normal.predict(b,m,b.makeMove(m),4,-1);
   assert(fork.cues[learn::DoubleAttack] && fork.cues[learn::MajorAttack]);
+  assert(fork.lesson[learn::ForkContact] && fork.lesson[learn::RoyalFork]);
+  assert(fork.lesson[learn::MinorFork] && fork.lesson[learn::EndFork]);
+  auto trained=normal;
+  trained.correction[learn::RoyalFork]=.5f;
+  assert(std::abs(trained.predict(b,m,b.makeMove(m),4,-1).logit-fork.logit-.5f)<1e-5f);
+  auto mirror=Board::fromFEN("2Q5/8/1k6/3n1K2/8/8/8/8 b - - 0 1");
+  auto left=position::features(b),right=position::features(mirror);
+  for(int i=0;i<position::Count;i++)assert(std::abs(left[i]+right[i])<1e-5f);
+  assert(position::utility(b)==position::utility(mirror));
+  auto now=std::chrono::steady_clock::now();
+  position::Continuations limited{{},now,0};
+  assert(limited.reply(b,2,1,-32000,32000)==0 && limited.stopped);
+  position::Continuations test{{},now+std::chrono::seconds(1),500};
+  auto mated=Board::fromFEN("7k/6Q1/5K2/8/8/8/8/8 b - - 0 1");
+  assert(test.reply(mated,1,1,-32000,32000)==1-position::Continuations::mate);
+  auto stale=Board::fromFEN("7k/5K2/6Q1/8/8/8/8/8 b - - 0 1");
+  assert(test.reply(stale,1,1,-32000,32000)==0);
   auto promoted=normal;
   promoted.pattern[learn::DoubleAttack]+=1;
   auto predicted=promoted.predict(b,m,b.makeMove(m),4,-1);
@@ -116,6 +133,8 @@ int main() {
     auto push=legal(race,race.whiteToMove?"a6a7":"a3a2");
     auto features=normal.predict(race,push,race.makeMove(push),3,-1);
     assert(features.cues[learn::OutsideSquare] && features.cues[learn::SixthOrSeventh]);
+    auto passed=position::features(race.makeMove(push));
+    assert(passed[position::Outside]==(race.whiteToMove?1.f:-1.f));
   }
   for (auto &phase : profiles)
     for (auto &row : phase) {

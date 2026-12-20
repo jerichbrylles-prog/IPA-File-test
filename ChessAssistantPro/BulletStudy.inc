@@ -63,7 +63,7 @@ static void CAPCheckpoint(){
         @"priorities":[NSData dataWithBytes:&capPriorities length:sizeof(capPriorities)],
         @"match2":[NSData dataWithBytes:&capMatch length:sizeof(capMatch)],
         @"duel2":[NSData dataWithBytes:&capDuel length:sizeof(capDuel)],@"audit":@(capAudit),
-        @"progress3":[NSData dataWithBytes:&progress length:sizeof(progress)]};
+        @"progress4":[NSData dataWithBytes:&progress length:sizeof(progress)]};
     if(![state writeToURL:CAPStudyURL(@"model.plist") error:nil])CAPUILog(@"[Memory] Checkpoint failed");
 }
 static void CAPStudyInit(){
@@ -92,8 +92,8 @@ static void CAPStudyInit(){
         if(capMatch.length<0 || capMatch.length>256)capMatch={};
     }
     capCandidate=bullet::learn::snapshot();
-    NSData* data=loaded?state[@"progress3"]:nil;
-    if(loaded && !data && (state[@"progress1"] || state[@"progress2"])){
+    NSData* data=loaded?state[@"progress4"]:nil;
+    if(loaded && !data && (state[@"progress1"] || state[@"progress2"] || state[@"progress3"])){
         capUpdates=[state[@"accepted"] unsignedIntegerValue];capSegment=[state[@"segment"] unsignedIntegerValue];
         capLastFen=state[@"fen"];
         CAPUILog(@"[Memory] Restored previous policy and archive cursor. Starting a new pattern trial.");

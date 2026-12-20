@@ -26,7 +26,8 @@ test:
 	  $(BUILD)/$$name; \
 	done
 
-$(DYLIB): Tweak.xm CAPArrowRoute.hpp bulletdb.hpp BulletProfiles.inc BulletLearn.hpp BulletPatterns.hpp BulletWeights.inc BulletStudy.inc BulletReview.hpp BulletScoreboard.inc bulletdb.mm CAPForeground.hpp CAPChessBoard.hpp CAPMaiaEngine.hpp CAPPosition.hpp CAPHumanMind.hpp CAPDecision.hpp CAPSimulation.hpp CAPOpeningBook.hpp substrate.tbd Makefile
+$(DYLIB): Tweak.xm CAPArrowRoute.hpp bulletdb.hpp BulletProfiles.inc BulletLearn.hpp BulletPatterns.hpp BulletWeights.inc BulletStudy.inc BulletReview.hpp BulletScoreboard.inc bulletdb.mm CAPForeground.hpp CAPChessBoard.hpp CAPMaiaEngine.hpp CAPPosition.hpp CAPHumanMind.hpp CAPDecision.hpp CAPSimulation.hpp CAPOpeningBook.hpp substrate.tbd Makefile \
+          BulletPosition.hpp BulletOutcomes.inc BulletResponse.hpp BulletResponses.inc BulletContinuation.inc
 	@mkdir -p $(BUILD)
 ifeq ($(shell uname -s),Linux)
 	$(BIN)/clang++ --target=$(ARCHS)-apple-ios17.0 -isysroot "$(SDK)" -nostdinc++ \

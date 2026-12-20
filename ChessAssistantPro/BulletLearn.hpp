@@ -1,6 +1,6 @@
 #pragma once
 #include "bulletdb.hpp"
-#include "BulletPatterns.hpp"
+#include "BulletResponse.hpp"
 #include <string_view>
 namespace bullet::learn {
 constexpr int N=36,H=12,D=8;
@@ -8,6 +8,7 @@ using Features=std::array<float,N>;
 struct Example {
     Features x{};
     Patterns cues{};
+    Lessons lesson{};
     float h[H]{},deep[D]{},logit=0, outcome=0;
 };
 inline Features encode(const Board& b,Move m,const Board& child,int pieces,int lastTo){
@@ -45,6 +46,7 @@ struct Net {
     float w[H][N]{}, policy[H]{}, result[H]{};
     Adapter residual{};
     Patterns pattern{};
+    Lessons correction{};
     void init(){
         unsigned seed=123;
         auto randWeight=[&](){seed=1664525u*seed+1013904223u;return (float(seed>>8)/16777216.f-.5f)*.48f;};
@@ -71,13 +73,22 @@ struct Net {
         e.outcome=1.f/(1.f+std::exp(-e.outcome));
         return e;
     }
-    Example predict(const Board& b,Move m,const Board& child,int pieces,int lastTo,int replies=-1)const{
+    Example basePrediction(const Board& b,Move m,const Board& child,int pieces,int lastTo,int replies=-1)const{
         auto e=eval(encode(b,m,child,pieces,lastTo));
         e.cues=patterns(b,m,child,pieces,e.x[17]!=0,e.x[26]!=0,e.x[27]!=0,replies);
         for(int i=0;i<PatternCount;++i)e.logit+=pattern[i]*e.cues[i];
         return e;
     }
+    Example predict(const Board& b,Move m,const Board& child,int pieces,int lastTo,int replies=-1)const{
+        auto e=basePrediction(b,m,child,pieces,lastTo,replies);
+        e.logit+=responseAdjustment(response(b,m,child,e,lastTo));
+        e.lesson=lessons(child,m,e.x[17]!=0,e.x[27]!=0,e.cues[RetreatToSafety]!=0,
+                         pieces<=12,e.cues[MateNow]!=0);
+        for(int i=0;i<LessonCount;++i)e.logit+=correction[i]*e.lesson[i];
+        return e;
+    }
     bool valid()const{
+        for(float v:correction)if(!(std::abs(v)<=2))return false;
         for(float v:pattern)if(!(std::abs(v)<=6))return false;
         for(int i=0;i<D;i++){
             for(float v:residual.hidden[i])if(!(std::abs(v)<=12))return false;
@@ -95,7 +106,8 @@ void publish(const Net&);
 // Accepted models from both earlier layouts are prefixes of this one. Do
 // not carry partial gradients or validation scores across a format change.
 inline bool restorePolicy(Net& output,const void* bytes,size_t n,const Patterns& seed={}){
-    if(!bytes || (n!=sizeof(Net) && n!=offsetof(Net,pattern) && n!=offsetof(Net,residual)))return false;
+    if(!bytes || (n!=sizeof(Net) && n!=offsetof(Net,correction) &&
+       n!=offsetof(Net,pattern) && n!=offsetof(Net,residual)))return false;
     Net candidate{};
     candidate.pattern=seed;
     std::memcpy(&candidate,bytes,n);
@@ -386,6 +398,7 @@ inline Metrics study(Net& model,const Game& game,float rate,Skills* stats=nullpt
             for(auto& row:grad.residual.hidden)for(float& v:row)v=0;
             for(int k=0;k<l.n;k++){
                 auto& e=a[k];float err=(float(k==target)-e.logit/sum)*(punished?.25f:emphasis);
+                for(int i=0;i<LessonCount;++i)grad.correction[i]+=err*e.lesson[i];
                 for(int i=0;i<PatternCount;++i)grad.pattern[i]+=err*e.cues[i];
                 float outcome=k==target?.15f*delta:0.f;
                 float back[H]{};
@@ -407,13 +420,24 @@ inline Metrics study(Net& model,const Game& game,float rate,Skills* stats=nullpt
                     grad.policy[i]+=err*e.h[i];grad.result[i]+=outcome*e.h[i];
                 }
             }
-            // Learn the sparse pattern residual faster than the pre-trained backbone.
-            // The finish feature is rare and only fires on a legal checkmate.
+            // The archive response layer already accounts for correlated
+            // contacts. Keep frequent features on a much smaller step than
+            // rare, conclusive finishes to avoid amplifying the same check
+            // through multiple overlapping signals in one 64-game trial.
             for(int i=0;i<PatternCount;++i){
-                float lr=std::min(.015f,rate*(i==MateNow?150.f:12.f));
+                float lr=std::min(.015f,rate*(i==MateNow?150.f:.6f));
                 model.pattern[i]=std::clamp(model.pattern[i]+lr*focusGain*grad.pattern[i],-6.f,6.f);
             }
-            auto step=[&](float& v,float g){v=std::clamp(v+.2f*rate*g,-12.f,12.f);};
+            // An overlooked, successful human tactic gets extra practice in the
+            // small correction layer only. Unchosen alternatives supply the
+            // opposing gradients, including attractive but unsound checks.
+            bool missed=best!=target && y>=.5f && !punished;
+            for(int i=0;i<LessonCount;++i){
+                float boost=missed && a[target].lesson[i] ? 1.4f : 1.f;
+                float lr=std::min(.02f,rate*(i==MatingMove?180.f:1.2f));
+                model.correction[i]=std::clamp(model.correction[i]+boost*lr*grad.correction[i],-2.f,2.f);
+            }
+            auto step=[&](float& v,float g){v=std::clamp(v+.01f*rate*g,-12.f,12.f);};
             for(int r=0;r<D;r++){
                 step(model.residual.actor[r],grad.residual.actor[r]);
                 step(model.residual.critic[r],grad.residual.critic[r]);

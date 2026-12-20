@@ -2,6 +2,7 @@
 #include <chrono>
 #include <mutex>
 #include "BulletLearn.hpp"
+#include "BulletPosition.hpp"
 namespace bullet::learn {
 #include "BulletWeights.inc"
 static std::mutex lock;
@@ -197,6 +198,7 @@ static int danger(const Board &child, const Moves &replies,int& budget) {
   }
   return loss;
 }
+#include "BulletContinuation.inc"
 Choice Table::pick(const Board &b, Last last, double seconds, int elo,
                    std::span<const Move> legal, uint64_t seed, Policy,
                    void *) const {
@@ -262,6 +264,8 @@ Choice Table::pick(const Board &b, Last last, double seconds, int elo,
   Choice alternate{},previous{};
   bool bestQuiet=false;
   Choice pick{};
+  position::Candidate options[256];
+  int optionCount=0;
   // One budget per board. Never skip the immediate mate and material screens.
   const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(4);
   int threeBudget=2400, twoBudget=24000, defenseBudget=4800;
@@ -312,6 +316,7 @@ Choice Table::pick(const Board &b, Last last, double seconds, int elo,
       best=800000;pick={m,level};continue;
     }
     if (best>=800000) continue;
+    double human=score;
     int risk=draw?0:danger(child,replies,defenseBudget);
     int net=gain(b,m)-risk;
     if (risk>=90) score-=risk==100?100000:90000;
@@ -357,13 +362,16 @@ Choice Table::pick(const Board &b, Last last, double seconds, int elo,
       else if(drawScore>lottery){lottery=drawScore;alternate={m,1};}
     }
     score+=.65*double(mix(seed+code(m))>>11)*0x1p-53;
+    if(risk<90 && !(opening && code(m)==last.avoidOpening && quiet))
+      options[optionCount++]={{m,level},human,int(score*100.)};
     if (score>best) { bestQuiet=quiet;best=score; pick={m,level}; }
   }
   if(bestQuiet && best<800000){
-    if(alternate.level)return alternate;
-    if(repeat>-1e9)return previous;
+    if(alternate.level)pick=alternate;
+    else if(repeat>-1e9)pick=previous;
   }
-  return pick;
+  if(best>=800000)return pick;
+  return position::compare(b,last,options,optionCount,pick,pieces,opening && bestQuiet);
 }
 learn::Topic learn::review(const Board& b,Move m){
     if(m.from==m.to)return Topic::Defeat;
@@ -459,6 +467,7 @@ Choice select(const Board &b, Last last, double clock, int elo,
   } else lock.lock();
   if (!load())
     return {};
+  last.uiThread=NSThread.isMainThread;
   return db.pick(b, last, clock, elo, moves, seed, nullptr, nullptr);
 }
 } // namespace bullet

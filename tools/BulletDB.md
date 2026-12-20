@@ -212,3 +212,74 @@ and 34 losses for the final model (57.5 points, interval 48 to 67). The
 results support a stronger overall release. They do not establish a
 guaranteed improvement from training or a particular Elo. Desktop training
 was accelerated between games. Phone scheduling and latency can differ.
+
+## BulletDB 23 Pro
+
+In the 23 Plus reference match, opponents promoted in 15 of the 25 losses.
+The new position model uses 42 board features including pawn races, support
+and blockades, mobility, king safety and material. A separate 88-input,
+32-hidden-unit network adjusts the archived move prior. It learned from
+477,136 sampled human decisions and their legal alternatives. The result
+model learned from 319,729 sampled positions and game outcomes. Neither
+model used Stockfish or Maia as a teacher.
+
+The selector combines this evidence with legal counterplay. It looks at
+responses to a candidate, extends exchanges and check evasions, and uses
+the last fully scored pass if interrupted. The added work is limited to
+4,400 nodes or 6,800 with at most 12 pieces, with periodic clock checks
+against a 20 ms budget (3 ms on the UI thread). These are additional
+budgets, not hard limits on total time. The selector can find a move that
+never occurred in that position in the table.
+
+The on-device learner adds eight bounded corrections for forks, escapes
+and mating moves. A live move can prioritize similar examples. The actual
+labels come from the human study archive. Smaller steps for overlapping
+signals keep routine tactics from displacing the archive policy in one
+batch. Acceptance still requires lower validation loss, skill checks,
+preserved mate coverage and a paired policy check. Older accepted weights
+load with zero corrections. Incomplete older trials restart.
+
+### Reproducing the archive checks
+
+Use local copies of the player-folder ZIPs. Run from the repository root
+with Python, python-chess, NumPy, PyTorch CPU and a C++20 compiler.
+Keep generated data outside the repository. The two split files exclude
+the original study and validation move sequences. Broader table coverage
+can overlap the sampled games.
+
+```sh
+python3 tools/bullet_samples.py ../sample ../study.txt ../validation.txt ../Bullet3.zip ../Bullet20.zip
+c++ -std=c++20 -O2 tools/bullet_positions.cpp -o ../sample/positions
+c++ -std=c++20 -O2 tools/bullet_choices.cpp -o ../sample/choices
+../sample/positions ../sample/train.txt ../sample/features.bin
+../sample/choices ../sample/train.txt ../sample/choices.bin
+python3 tools/bullet_positions.py ../sample/features.bin ../sample/BulletOutcomes.inc
+python3 tools/bullet_choices.py ../sample/choices.bin ../sample/BulletResponses.inc
+c++ -std=c++20 -O2 tests/bullet_recognition.cpp -o ../sample/check
+../sample/check ../bullet_db.bin ../validation.txt ../sample/test.txt - ../sample/labels.txt
+python3 tests/bullet_labels.py ../sample/test.txt ../sample/labels.txt
+```
+
+The audit compiles the checked-in coefficients. Pass a saved Net in place
+of the dash to check an accepted model. The original split used 1,020
+training games and 80 test games per player. On 150,900 test plies the
+four annotations agreed with python-chess. A direct fork attacks at
+least two opposing non-pawns with the moved piece. A defensive move
+answers a check or moves an attacked piece to an unattacked square.
+An ending has at most 12 pieces before the move. Detection measures
+classification of recorded moves. Choosing a move is a separate test.
+
+| Test | 23 Plus policy | Pro initial policy |
+|---|---:|---:|
+| Mate in one, any mating move | 96/100 | 97/100 |
+| Human fork move | 258/500 | 255/500 |
+| Human defense | 2,374/5,000 | 2,553/5,000 |
+| Human ending | 1,874/5,000 | 2,024/5,000 |
+
+With the tactical rules enabled the selector found 100/100 mates.
+The fixed Pro match against BulletDB 20 used the same 50 profile pairs
+and reversed colors as the 23 Plus comparison, with 60 seconds per side
+and no increment. It finished 97 wins, 1 draw and 2 losses, compared
+with 58 wins, 17 draws and 25 losses. The fixed match predates the
+zero-initialized correction layer. Desktop clocks, different opponents
+and the timing of study can all affect results.

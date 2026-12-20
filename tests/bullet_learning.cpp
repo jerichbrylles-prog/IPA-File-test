@@ -37,9 +37,13 @@ int main(int argc,char**argv){
  candidateModel.pattern[MateNow]=0;
  auto metrics=study(candidateModel,g,.0001f);
  assert(metrics.mates==1 && candidateModel.pattern[MateNow]>0);
+ assert(candidateModel.correction[MatingMove]>0);
  Net restored{};
  assert(restorePolicy(restored,&candidateModel,sizeof(Net)));
  assert(restored.pattern==candidateModel.pattern);
+ assert(restored.correction==candidateModel.correction);
+ assert(restorePolicy(restored,&candidateModel,offsetof(Net,correction)));
+ assert(restored.pattern==candidateModel.pattern && restored.correction[MatingMove]==0);
  assert(restorePolicy(restored,&candidateModel,offsetof(Net,pattern)));
  assert(restored.pattern[MateNow]==0 && restored.policy[0]==candidateModel.policy[0]);
  assert(restored.residual.actor[0]==candidateModel.residual.actor[0]);
@@ -107,6 +111,7 @@ int main(int argc,char**argv){
   for(int i=0;i<D;++i)emit("residual.hidden["+std::to_string(i)+"]",base.residual.hidden[i]);
   emit("residual.actor",base.residual.actor);emit("residual.critic",base.residual.critic);
   emit("pattern",base.pattern);
+  emit("correction",base.correction);
   file<<"return n; }();\n";
   if(!file)return 4;
  }

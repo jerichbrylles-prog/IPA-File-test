@@ -59,6 +59,7 @@ struct Last {
   int pressure=-1;
   uint16_t avoidOpening = 0;
   std::span<const uint64_t> history{};
+  bool uiThread=false;
 };
 inline uint64_t patch(const Board &b, Last l, int center, int r, int role) {
   uint64_t h = 1 + pieceType(b.sq[l.move.to]) + 8 * l.capture +
