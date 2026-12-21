@@ -114,6 +114,26 @@ int main() {
   assert(test.reply(mated,1,1,-32000,32000)==1-position::Continuations::mate);
   auto stale=Board::fromFEN("7k/5K2/6Q1/8/8/8/8/8 b - - 0 1");
   assert(test.reply(stale,1,1,-32000,32000)==0);
+  // Two harmless knight cycles end in a draw even though a double pawn
+  // push left a nominal en-passant target in the first snapshot.
+  auto pushed=start.makeMove(legal(start,"e2e4"));
+  assert(pushed.epSquare>=0);
+  uint64_t repeated[]={pushed.repetitionHash(),pushed.repetitionHash()};
+  // A fresh pawn push resets the reversible window.
+  test.history=repeated;
+  assert(test.reply(pushed,0,1,-32000,32000)==position::utility(pushed));
+  assert(test.path[1]==repeated[0]);
+  auto cycled=pushed;
+  for(auto uci:{"g8f6","g1f3","f6g8","f3g1","g8f6","g1f3","f6g8","f3g1"})
+    cycled=cycled.makeMove(legal(cycled,uci));
+  assert(test.reply(cycled,2,1,-32000,32000)==0);
+  test.history={};
+  // The best checking move here mates. Verify the search itself
+  // without relying on an opening entry or a trained score.
+  auto finishNow=Board::fromFEN("7k/8/5KQ1/8/8/8/8/8 w - - 0 1");
+  test.remaining=20000;
+  assert(test.reply(finishNow,1,1,-32000,32000)==position::Continuations::mate-2);
+  assert(!test.stopped);
   auto promoted=normal;
   promoted.pattern[learn::DoubleAttack]+=1;
   auto predicted=promoted.predict(b,m,b.makeMove(m),4,-1);

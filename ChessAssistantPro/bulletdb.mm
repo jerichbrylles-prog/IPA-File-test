@@ -371,7 +371,7 @@ Choice Table::pick(const Board &b, Last last, double seconds, int elo,
     else if(repeat>-1e9)pick=previous;
   }
   if(best>=800000)return pick;
-  return position::compare(b,last,options,optionCount,pick,pieces,opening && bestQuiet);
+  return position::compare(b,last,options,optionCount,pick,pieces,opening && bestQuiet,seconds);
 }
 learn::Topic learn::review(const Board& b,Move m){
     if(m.from==m.to)return Topic::Defeat;
